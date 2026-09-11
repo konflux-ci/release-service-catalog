@@ -210,9 +210,16 @@ cleanup_test_releases() {
         --ignore-not-found || echo "Warning: Failed to delete labeled test Releases"
 }
 
+# True unless test.env sets CREATE_GITHUB_REPOSITORIES=false. Suites that never
+# create a GitHub repository must set that so cleanup does not delete one.
+suite_creates_github_repositories() {
+  [ "${CREATE_GITHUB_REPOSITORIES:-true}" = "true" ]
+}
+
 # Function for cleaning up resources
 # Relies on global variables: CLEANUP, SUITE_DIR, component_repo_name, component_branch, tmpDir, advisory_yaml_dir
-# Optional variables: component2_repo_name (for multi-component tests), uuid (from test.env), tenant_namespace
+# Optional variables: component2_repo_name (for multi-component tests), uuid (from test.env), tenant_namespace,
+# CREATE_GITHUB_REPOSITORIES (false skips repository and webhook cleanup)
 # Optional suite hook: suite_exit_cleanup() in <suite>/test.sh (runs before resource cleanup; always invoked).
 # Suites that patch decrypt_secrets output in place should delete those files here so the next run decrypts fresh.
 cleanup_resources() {
@@ -247,16 +254,22 @@ cleanup_resources() {
     # created). Deduplicate, since some components share one repo (e.g.
     # component2 reuses the component repo, multi_happy_component_2 reuses
     # multi_happy_component_1's) so each repo is deleted only once.
-    local _deleted_repos=" "
-    for component in ${PTSV_COMPONENTS}; do
-      local _rv="${component}_repo_name"
-      local _repo="${!_rv}"
-      if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
-        echo "Deleting Github repository ${_repo} ..." >> "${cleanup_log_file}"
-        "${SUITE_DIR}/../scripts/delete-repository.sh" "${_repo}"
-        _deleted_repos="${_deleted_repos}${_repo} "
-      fi
-    done
+    # Skip when the suite did not create a repository. The name in test.env can
+    # match an existing repo when a uuid is reused.
+    if suite_creates_github_repositories; then
+      local _deleted_repos=" "
+      for component in ${PTSV_COMPONENTS}; do
+        local _rv="${component}_repo_name"
+        local _repo="${!_rv}"
+        if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
+          echo "Deleting Github repository ${_repo} ..." >> "${cleanup_log_file}"
+          "${SUITE_DIR}/../scripts/delete-repository.sh" "${_repo}"
+          _deleted_repos="${_deleted_repos}${_repo} "
+        fi
+      done
+    else
+      echo "Skipping GitHub repository cleanup; this suite did not create one" | tee -a "${cleanup_log_file}"
+    fi
 
     if [ -n "$tmpDir" ] && [ -d "$tmpDir" ]; then
         echo "Deleting test resources..." | tee -a "${cleanup_log_file}"
@@ -294,7 +307,8 @@ cleanup_resources() {
 
     # Remove the test webhook entries so pipelines-as-code-webhooks-secret doesn't grow to
     # its limit and cause "etcdserver: request is too large".
-    if [ -n "$tenant_namespace" ]; then
+    # Only remove an entry when this run created the repository.
+    if suite_creates_github_repositories && [ -n "$tenant_namespace" ]; then
         for component in ${PTSV_COMPONENTS}; do
             local _v="${component}_git_url"
             local _git_url="${!_v}"
