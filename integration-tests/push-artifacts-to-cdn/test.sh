@@ -8,8 +8,11 @@ PTSV_COMPONENTS="component component2 component3"
 # --- Snapshot and Release Management ---
 
 wait_for_releases() {
+    local expected_count
+    expected_count="$(wc -w <<< "${PTSV_COMPONENTS}")"
+
     local snapshot_name
-    snapshot_name=$(wait_for_multi_component_snapshot)
+    snapshot_name=$(wait_for_components_snapshot "" "${expected_count}")
     if [ -z "$snapshot_name" ]; then
         echo "Could not find multi-component snapshot"
         exit 1
@@ -33,9 +36,13 @@ EOF
 
     export RELEASE_NAME=${release_name}
     export RELEASE_NAMESPACE=${tenant_namespace}
-    "${SUITE_DIR}/../scripts/wait-for-release.sh"
+    # On failure with --interactive, this offers a retry on the same snapshot.
+    "${SUITE_DIR}/../scripts/wait-for-release.sh" \
+        || handle_test_failure "Release ${release_name} failed" "${RELEASE_NAME}" "${RELEASE_NAMESPACE}" \
+        || exit 1
 
-    export RELEASE_NAMES="${release_name}"
+    # RELEASE_NAME may now be a retry name, not the original.
+    export RELEASE_NAMES="${RELEASE_NAME}"
 }
 
 # --- Release Verification ---
