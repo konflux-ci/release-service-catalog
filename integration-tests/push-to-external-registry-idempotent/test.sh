@@ -13,6 +13,45 @@
 # --- Global Script Variables (Defaults) ---
 CLEANUP="true"
 
+# Create the Release manually, since this suite supports multi-component
+# runs and must wait for all component builds to complete first.
+wait_for_releases() {
+    local expected_count
+    expected_count="$(wc -w <<< "${PTSV_COMPONENTS}")"
+
+    local snapshot_name
+    snapshot_name=$(wait_for_components_snapshot "" "${expected_count}")
+    if [ -z "${snapshot_name}" ]; then
+        echo "Could not find matching snapshot"
+        exit 1
+    fi
+
+    local release_name="idempotent-${uuid}"
+
+    cat <<EOF | kubectl apply -f -
+apiVersion: appstudio.redhat.com/v1alpha1
+kind: Release
+metadata:
+  name: ${release_name}
+  namespace: ${tenant_namespace}
+  labels:
+    originating-tool: "${originating_tool}"
+    test-run-uuid: "${uuid}"
+spec:
+  snapshot: ${snapshot_name}
+  releasePlan: ${release_plan_name}
+EOF
+
+    export RELEASE_NAME=${release_name}
+    export RELEASE_NAMESPACE=${tenant_namespace}
+    # On failure with --interactive, this offers a retry on the same snapshot.
+    "${SUITE_DIR}/../scripts/wait-for-release.sh" \
+        || handle_test_failure "Release ${release_name} failed" "${RELEASE_NAME}" "${RELEASE_NAMESPACE}" \
+        || exit 1
+
+    # RELEASE_NAME may now be a retry name, not the original.
+    export RELEASE_NAMES="${RELEASE_NAME}"
+}
 
 patch_component_source_before_merge() {
     if [[ "${PTSV_BUILD_PIPELINE}" != "docker-build-multi-platform-oci-ta" ]] \
@@ -230,7 +269,14 @@ EOF
     echo "Waiting for second release to complete..."
     export RELEASE_NAME="${second_release_name}"
     export RELEASE_NAMESPACE="${tenant_namespace}"
-    "${SUITE_DIR}/../scripts/wait-for-release.sh"
+    # On failure with --interactive, this offers a retry on the same snapshot.
+    "${SUITE_DIR}/../scripts/wait-for-release.sh" \
+        || handle_test_failure "Release ${second_release_name} failed" "${RELEASE_NAME}" "${RELEASE_NAMESPACE}" \
+        || exit 1
+
+    # RELEASE_NAME may now be a retry's name, not the original.
+    # Keep second_release_name in sync so the checks below use the right Release.
+    second_release_name="${RELEASE_NAME}"
 
     echo ""
     echo "════════════════════════════════════════════════════════════════════"
