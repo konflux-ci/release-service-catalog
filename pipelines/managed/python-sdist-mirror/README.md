@@ -15,7 +15,7 @@ Unlike wheel release pipelines, this pipeline does NOT perform wheel signing or 
 | enterpriseContractPolicy        | JSON string containing the Enterprise Contract policy configuration | No       | -                                                                |
 | enterpriseContractExtraRuleData | Extra rule data for Enterprise Contract                             | Yes      | ""                                                               |
 | taskGitUrl                      | Git repository containing the release tasks                         | Yes      | https://github.com/konflux-lightwell/release-service-catalog.git |
-| taskGitRevision                 | Git revision for release tasks                                      | Yes      | d5e29f2cbf2afed3ec46769923e24330789ad721                         |
+| taskGitRevision                 | Git revision for release tasks                                      | Yes      | f435b6bc6b8a6e7bab4ee350a3853e114b9d2d78                         |
 | taisceCuanGitUrl                | Git repository containing taisce-cuan tasks                         | Yes      | https://github.com/konflux-lightwell/taisce-cuan.git             |
 | taisceCuanGitRevision           | Revision for taisce-cuan tasks                                      | Yes      | ff9980a0c2024e745ac40e98a6c3d297271fed6f                         |
 | ociStorage                      | OCI storage repository for Trusted Artifacts                        | Yes      | quay.io/konflux-ci/release-service-trusted-artifacts             |
