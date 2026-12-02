@@ -64,6 +64,14 @@ class _FakeBlob:
         _blobs.append(self._blob)
 
 
+class _FakeContainer:
+    """Container client stub for the create-container test path."""
+
+    def exists(self) -> bool:
+        """Report that the mock container must be created."""
+        return False
+
+
 class BlobServiceClient:
     """BlobServiceClient stub that records container create and uploads."""
 
@@ -75,6 +83,12 @@ class BlobServiceClient:
         if credential is None:
             raise RuntimeError("missing credential")
         _client_created = True
+
+    def get_container_client(self, container: str) -> _FakeContainer:
+        """Return the mock container client."""
+        if container != _EXPECTED_CONTAINER:
+            raise RuntimeError(f"unexpected container: {container}")
+        return _FakeContainer()
 
     def create_container(self, name: str) -> None:
         """Accept container create for the mock container name."""
