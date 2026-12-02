@@ -38,7 +38,9 @@ verify_release_contents() {
         # advisory_yaml_dir is made global by not declaring it local
         advisory_yaml_dir=$(mktemp -d -p "$(pwd)")
         echo "Fetching advisory content to ${advisory_yaml_dir}..."
-        "${SUITE_DIR}/../scripts/get-advisory-content.sh" "${managed_namespace}" "${managed_sa_name}" "${advisory_internal_url}" "${advisory_yaml_dir}"
+        "${SUITE_DIR}/../scripts/get-advisory-content.sh" \
+          "${managed_namespace}" "${managed_sa_name}" "${advisory_internal_url}" \
+          "${advisory_yaml_dir}" "${PTSV_INTENTION:-staging}"
         if [ ! -f "${advisory_yaml_dir}/advisory.yaml" ]; then
             echo "🔴 Advisory YAML not found at ${advisory_yaml_dir}/advisory.yaml"
             failures=$((failures+1))

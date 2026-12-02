@@ -13,6 +13,51 @@ log_warning() {
     echo "⚠️ Warning: $1"
 }
 
+apply_ptsv_overrides() {
+    local overrides="${PIPELINE_TEST_SUITE_VARS:-}"
+    local override_count index key value_type value
+
+    if [ -z "${overrides}" ]; then
+        return 0
+    fi
+
+    if ! jq -e 'type == "object"' >/dev/null 2>&1 <<< "${overrides}"; then
+        log_error "PIPELINE_TEST_SUITE_VARS must be a JSON object"
+    fi
+
+    override_count="$(jq 'length' <<< "${overrides}")"
+    for ((index = 0; index < override_count; index++)); do
+        key="$(jq -r ". | to_entries[${index}].key" <<< "${overrides}")"
+        if [[ ! "${key}" =~ ^PTSV_[A-Za-z0-9_]+$ ]]; then
+            log_error \
+                "Invalid PIPELINE_TEST_SUITE_VARS key '${key}': expected a PTSV_* shell variable"
+        fi
+
+        value_type="$(jq -r ". | to_entries[${index}].value | type" <<< "${overrides}")"
+        case "${value_type}" in
+            string|number|boolean)
+                ;;
+            *)
+                log_error \
+                    "Invalid PIPELINE_TEST_SUITE_VARS value for ${key}: expected string, number, or boolean"
+                ;;
+        esac
+
+        value="$(jq -r ". | to_entries[${index}].value | tostring" <<< "${overrides}")"
+        export "${key}=${value}"
+    done
+}
+
+validate_ptsv_intention() {
+    case "${PTSV_INTENTION:-}" in
+        ""|staging|e2e)
+            ;;
+        *)
+            log_error "Invalid PTSV_INTENTION '${PTSV_INTENTION}': expected staging or e2e"
+            ;;
+    esac
+}
+
 # Function to check for required environment variables
 # depends on global variables: PTSV_COMPONENTS
 check_env_vars() {
