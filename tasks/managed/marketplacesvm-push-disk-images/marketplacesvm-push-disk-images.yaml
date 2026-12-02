@@ -150,7 +150,41 @@ spec:
       env:
         - name: UPLOAD_CONTAINER_NAME  # pulled by the pubtools-marketplacesvm script.
           value: $(params.uploadContainerName)
-      command: ["python3", "-m", "release_service_utils.tasks.managed.marketplacesvm_push_disk_images"]
+      # Temporary cgroup sampling for the RELEASE-2758 memory test.
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        cg=/sys/fs/cgroup
+
+        if [[ -r "${cg}/memory.current" ]]; then
+          (
+            while true; do
+              timestamp=$(date -u +'%Y-%m-%dT%H:%M:%S.%3NZ')
+              current=$(<"${cg}/memory.current")
+              peak=unavailable
+              if [[ -r "${cg}/memory.peak" ]]; then
+                peak=$(<"${cg}/memory.peak")
+              fi
+              stats=$(awk '
+                FILENAME ~ /memory[.]stat$/ && $1 ~ /^(anon|file|file_dirty|file_writeback)$/ {
+                  printf " %s_bytes=%s", $1, $2
+                }
+                FILENAME ~ /memory[.]events$/ && $1 ~ /^(max|oom|oom_kill)$/ {
+                  printf " events_%s=%s", $1, $2
+                }
+              ' "${cg}/memory.stat" "${cg}/memory.events")
+              printf 'MEM %s current_bytes=%s peak_bytes=%s limit_bytes=%s%s\n' \
+                "${timestamp}" "${current}" "${peak}" "$(<"${cg}/memory.max")" "${stats}"
+              sleep 1
+            done
+          ) >&2 &
+          sampler_pid=$!
+          trap 'kill "${sampler_pid}" 2>/dev/null || true; wait "${sampler_pid}" 2>/dev/null || true' EXIT
+        else
+          printf '%s\n' 'MEM cgroup v2 memory counters unavailable' >&2
+        fi
+
+        python3 -u -m release_service_utils.tasks.managed.marketplacesvm_push_disk_images "$@"
       args:
         - --data-dir
         - $(params.dataDir)
