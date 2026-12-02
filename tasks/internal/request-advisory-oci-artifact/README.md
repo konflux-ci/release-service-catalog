@@ -7,6 +7,7 @@ Tekton task to request the advisory content from gitlab as an oci artifact.
 | Name                 | Description                                                                                           | Optional | Default value |
 |----------------------|-------------------------------------------------------------------------------------------------------|----------|---------------|
 | advisory_url         | The advisory url                                                                                      | No       | -             |
+| advisory_environment | The advisory repository environment to read from                                                      | Yes      | staging       |
 | requestTimeout       | InternalRequest timeout                                                                               | Yes      | 2700          |
 | pipelineRunUid       | The uid of the current pipelineRun. Used as a label value when creating internal requests             | No       | -             |
 | taskGitUrl           | The url to the git repo where the release-service-catalog tasks and stepactions to be used are stored | No       | -             |

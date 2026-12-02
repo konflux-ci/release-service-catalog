@@ -16,6 +16,7 @@
 #   $3: advisory_url        - The URL of the advisory OCI artifact to fetch.
 #   $4: output_dir          - The local directory where the fetched artifact content
 #                             will be extracted.
+#   $5: advisory_environment - Optional advisory repository environment. Defaults to staging.
 #
 # Environment Variables:
 #   KUBECONFIG (optional)                 - Path to the kubeconfig file. If not set,
@@ -49,6 +50,7 @@ validate_params() {
   managed_sa_name=$2
   advisory_url=$3
   output_dir=$4
+  advisory_environment=${5:-staging}
 
   if [ -z "$managed_namespace" ]; then
     error_exit "missing parameter managed_namespace"
@@ -62,9 +64,13 @@ validate_params() {
   if [ -z "$output_dir" ]; then
     error_exit "missing parameter output_dir"
   fi
+  if [[ "${advisory_environment}" != "staging" && "${advisory_environment}" != "e2e" ]]; then
+    error_exit "invalid advisory_environment '${advisory_environment}'. Expected staging or e2e"
+  fi
 
   echo "managed_namespace: ${managed_namespace}"
   echo "advisory_url: ${advisory_url}"
+  echo "advisory_environment: ${advisory_environment}"
   echo "output_dir: ${output_dir}"
 }
 
@@ -95,8 +101,9 @@ setup_env() {
 create_and_apply_pipelinerun() {
   local managed_sa_name_param=$1
   local advisory_url_param=$2
-  local pipelinerun_label_param=$3
-  local uuid_param=$4
+  local advisory_environment_param=$3
+  local pipelinerun_label_param=$4
+  local uuid_param=$5
 
   local pipelinerunYaml
   pipelinerunYaml=$(mktemp)
@@ -115,6 +122,8 @@ spec:
   params:
     - name: advisory_url
       value: ${advisory_url_param}
+    - name: advisory_environment
+      value: ${advisory_environment_param}
     - name: taskGitUrl
       value: ${RELEASE_CATALOG_GIT_URL}
     - name: taskGitRevision
@@ -214,8 +223,8 @@ fetch_and_extract_artifact() {
 # Main execution
 main() {
   # Ensure all parameters are passed
-  if [ "$#" -ne 4 ]; then
-    echo "Usage: $0 <managed_namespace> <managed_sa_name> <advisory_url> <output_dir>"
+  if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
+    echo "Usage: $0 <managed_namespace> <managed_sa_name> <advisory_url> <output_dir> [advisory_environment]"
     exit 1
   fi
 
@@ -225,8 +234,9 @@ main() {
   managed_sa_name=$2
   advisory_url=$3
   output_dir=$4
+  advisory_environment=${5:-staging}
 
-  validate_params "$managed_namespace" "$managed_sa_name" "$advisory_url" "$output_dir"
+  validate_params "$managed_namespace" "$managed_sa_name" "$advisory_url" "$output_dir" "$advisory_environment"
   setup_env # Relies on managed_namespace being set
 
   local pipelinerun_label="internal-services.appstudio.openshift.io/pipelinerun-uid"
@@ -234,7 +244,8 @@ main() {
   uuid=$(uuidgen) # Using uuidgen for better compatibility if 'uuid' command isn't 'uuidgen'
 
   local pipelinerun_name
-  pipelinerun_name=$(create_and_apply_pipelinerun "$managed_sa_name" "$advisory_url" "$pipelinerun_label" "$uuid")
+  pipelinerun_name=$(create_and_apply_pipelinerun \
+    "$managed_sa_name" "$advisory_url" "$advisory_environment" "$pipelinerun_label" "$uuid")
 
   if [ -z "$pipelinerun_name" ]; then
       error_exit "Failed to create or find PipelineRun."

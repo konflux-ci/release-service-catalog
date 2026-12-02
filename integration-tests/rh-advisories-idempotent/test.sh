@@ -501,7 +501,8 @@ verify_release_contents() {
         echo "Component image digest from first release: ${first_image_digest}"
 
         "${SUITE_DIR}/../scripts/get-advisory-content.sh" \
-            "${managed_namespace}" "${managed_sa_name}" "${first_advisory_url}" "${advisory_output_dir}" \
+            "${managed_namespace}" "${managed_sa_name}" "${first_advisory_url}" \
+            "${advisory_output_dir}" "${PTSV_INTENTION:-staging}" \
             2>/dev/null || true
 
         local advisory_file

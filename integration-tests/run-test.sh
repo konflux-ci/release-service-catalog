@@ -149,18 +149,6 @@ else
     exit 1
 fi
 
-# Apply PTSV_* overrides from PIPELINE_TEST_SUITE_VARS (typically supplied by an
-# IntegrationTestScenario). Only PTSV_* keys are allowed from the JSON object.
-apply_ptsv_overrides() {
-    if [[ -n "${PIPELINE_TEST_SUITE_VARS:-}" ]] && jq -e . >/dev/null 2>&1 <<<"${PIPELINE_TEST_SUITE_VARS}"; then
-        source <(
-            jq -r 'to_entries[]
-                   | select(.key | startswith("PTSV_"))
-                   | "export \(.key)=\(.value|@sh)"' <<<"${PIPELINE_TEST_SUITE_VARS}"
-        )
-    fi
-}
-
 PTSV_BUILD_PIPELINE=""
 PTSV_BUILD_PIPELINE_BUNDLE="latest"
 if [ -z "$PTSV_COMPONENTS" ]; then
@@ -170,6 +158,7 @@ fi
 # Apply the overrides BEFORE sourcing test.sh so suites that read PTSV_* at source
 # time (e.g. fbc-release scenario/component selection) see the override.
 apply_ptsv_overrides
+validate_ptsv_intention
 
 # Source test script (ensure this file exists and is correctly populated)
 if [ -f "${SUITE_DIR}/test.sh" ]; then
@@ -191,6 +180,7 @@ apply_ptsv_overrides
 if type select_components_for_matrix &>/dev/null; then
     select_components_for_matrix
 fi
+validate_ptsv_intention
 
 # If custom pipeline is specified, set annotation variable for later use in component patching.
 # Kustomize strips the quotes around ${PTSV_BUILD_PIPELINE_VALUE}. Include YAML single quotes in
