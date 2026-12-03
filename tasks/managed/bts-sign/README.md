@@ -24,7 +24,7 @@ an updated artifact from the signing worker before downstream import can run.
 | taskGitUrl              | Catalog repository URL for resolving the Trusted Artifact StepAction          | No       | -                                                 |
 | taskGitRevision         | Catalog revision for resolving the Trusted Artifact StepAction                | No       | -                                                 |
 | signingRepo             | Repository containing the internal BTS pipeline and worker task               | Yes      | https://gitlab.cee.redhat.com/signing/signing.git |
-| signingRevision         | Revision of the internal BTS pipeline and worker task                         | Yes      | f37e5a942f3bf9729108436dfda0113ac705a4ab          |
+| signingRevision         | Revision of the internal BTS pipeline and worker task                         | Yes      | ffdb8f244dd712dd3e570c9e062107d99d28ce93          |
 | trustedArtifactsDebug   | Non-empty value enables Trusted Artifact debug logging                        | Yes      | ""                                                |
 | orasOptions             | Additional options for extracting the input Trusted Artifact                  | Yes      | ""                                                |
 | caTrustConfigMapName    | ConfigMap containing the trusted CA bundle                                    | Yes      | trusted-ca                                        |
