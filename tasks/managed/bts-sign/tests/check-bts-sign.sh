@@ -43,7 +43,7 @@ write_requests() {
 }
 
 run_caller() {
-    rm -f "${WORK_DIR}/result" "${WORK_DIR}/mode" "${WORK_DIR}/request-args.json" "${WORK_DIR}/get-args.json"
+    rm -f "${WORK_DIR}/result" "${WORK_DIR}/request-args.json" "${WORK_DIR}/get-args.json"
     DATA_FILE="${WORK_DIR}/data.json" \
     SNAPSHOT_FILE="${WORK_DIR}/snapshot.json" \
     RELEASE_FILE="${WORK_DIR}/release.json" \
@@ -57,8 +57,7 @@ run_caller() {
     ORAS_OPTIONS="--debug" \
     TRUSTED_ARTIFACTS_DEBUG="1" \
     RESULT_FILE="${WORK_DIR}/result" \
-    MODE_RESULT="${WORK_DIR}/mode" \
-    SIGNING_REPO="https://gitlab.cee.redhat.com/dtodorov/signing.git" \
+    SIGNING_REPO="https://gitlab.cee.redhat.com/signing/signing.git" \
     SIGNING_REVISION="test-bts" \
     PIPELINERUN_UID="test-run" \
     TASKRUN_UID="test-task-run" \
@@ -74,16 +73,13 @@ run_caller() {
 check_request_args() {
     jq -e --arg artifact "${EXPECTED_ARTIFACT}" --arg allowed "$1" \
       --arg requester "$2" --arg account "${3:-release-service-account}" \
-      --arg mode "${4:-sign}" --arg alias "${5:-}" \
-      --arg principal "${6:-}" --arg keytab "${7:-keytab}" --arg secret "${8:-}" '. == [
+      --arg principal "$4" --arg keytab "$5" --arg secret "$6" '. == [
         "--pipeline", "bts-sign",
         "-p", ("source_data_artifact=" + $artifact),
         "-p", "snapshot_path=run/snapshot.json",
         "-p", "data_path=run/data.json",
         "-p", ("allowed_components=" + $allowed),
         "-p", ("requester=" + $requester),
-        "-p", ("mode=" + $mode),
-        "-p", ("probe_key_alias=" + $alias),
         "-p", ("kerberos_principal=" + $principal),
         "-p", ("kerberos_keytab=" + $keytab),
         "-p", ("kerberos_keytab_secret=" + $secret),
@@ -93,7 +89,7 @@ check_request_args() {
         "-p", "taTaskGitRevision=catalog-test",
         "-p", "orasOptions=--debug",
         "-p", "trustedArtifactsDebug=1",
-        "-p", "taskGitUrl=https://gitlab.cee.redhat.com/dtodorov/signing.git",
+        "-p", "taskGitUrl=https://gitlab.cee.redhat.com/signing/signing.git",
         "-p", "taskGitRevision=test-bts",
         "-l", "internal-services.appstudio.openshift.io/pipelinerun-uid=test-run",
         "-l", "internal-services.appstudio.openshift.io/taskrun-uid=test-task-run",
@@ -115,74 +111,85 @@ expect_failure() {
     [[ -z "${2:-}" || "${status}" == "$2" ]]
 }
 
-# Submit and consume the worker result without any signing credentials.
-jq -n '{signOptions: {allowedComponents: ["allowed-rpm", "absent-rpm"]}}' > "${WORK_DIR}/data.json"
+# No recipe leaves non-BTS imports alone and does not request signing credentials.
+for data in '{}' '{"signOptions":{"bts":{}}}' '{"signOptions":{"bts":{"manifests":null}}}'; do
+    printf '%s\n' "${data}" > "${WORK_DIR}/data.json"
+    run_caller
+    [[ "$(<"${WORK_DIR}/result")" == "${EXPECTED_ARTIFACT}" ]]
+    [[ $(wc -c < "${WORK_DIR}/result") -eq ${#EXPECTED_ARTIFACT} ]]
+    [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
+done
+
+# Submit a recipe and return only the artifact from the completed worker.
+jq -n '{signOptions: {
+  allowedComponents: ["allowed-rpm", "absent-rpm"],
+  bts: {manifests: {"allowed-rpm": [{package: "example", product_versions: ["rhel-10"],
+    signing_steps: [{id: "sign-x64", path: "./usr/libexec/example.efi", method: "pesign", key_alias: "alias"}]}]}},
+  signKeytab: {principal: "check-principal@IPA.REDHAT.COM", name: "check-keytab", secret: "check-keytab-secret"}
+}}' > "${WORK_DIR}/data.json"
 cp "${WORK_DIR}/data.json" "${WORK_DIR}/data-original.json"
-write_requests "${ARTIFACT_JSON}"
+RETURNED_ARTIFACT='quay.io/example/worker-result@sha256:returned'
+RETURNED_JSON=$(jq -cn --arg artifact "${RETURNED_ARTIFACT}" '$artifact')
+write_requests "${RETURNED_JSON}"
 run_caller
-[[ "$(<"${WORK_DIR}/result")" == "${EXPECTED_ARTIFACT}" ]]
-[[ $(wc -c < "${WORK_DIR}/result") -eq ${#EXPECTED_ARTIFACT} ]]
+[[ "$(<"${WORK_DIR}/result")" == "${RETURNED_ARTIFACT}" ]]
+[[ $(wc -c < "${WORK_DIR}/result") -eq ${#RETURNED_ARTIFACT} ]]
 [[ "$(<"${WORK_DIR}/output")" == *'Selected snapshot components: ["allowed-rpm"]'* ]]
 [[ "$(<"${WORK_DIR}/output")" == *'BTS PipelineRun: rhtap-releng-tenant/internalrequest-test'* ]]
 [[ "$(<"${WORK_DIR}/output")" == *'namespace=rhtap-releng-tenant pipelineRunUid=test-run taskRunUid=test-task-run'* ]]
 [[ "$(<"${WORK_DIR}/output")" == *'serviceAccount=release-service-account requester=test-author'* ]]
 [[ "$(<"${WORK_DIR}/output")" == *'BTS completed'* ]]
 [[ "$(<"${WORK_DIR}/output")" != *'BTS failed:'* ]]
-check_request_args '["allowed-rpm","absent-rpm"]' test-author
+check_request_args '["allowed-rpm","absent-rpm"]' test-author release-service-account \
+  check-principal@IPA.REDHAT.COM check-keytab check-keytab-secret
+if [[ $# -gt 0 ]]; then
+    # Optional contract check against the resolved signing pipeline YAML.
+    yq -o=json "$1" | jq -e --slurpfile request "${WORK_DIR}/request-args.json" '
+      [.spec.params[].name] as $supported |
+      [.spec.params[] | select(has("default") | not) | .name] as $required |
+      [$request[0] | to_entries[] | select(.value == "-p") |
+        .key as $position | $request[0][$position + 1] | split("=")[0]] as $supplied |
+      ($supplied - $supported | length == 0) and
+      ($required - $supplied | length == 0) and
+      ([.spec.results[].name] == ["sourceDataArtifact"])
+    ' > /dev/null
+fi
 jq -e '. == ["get", "internalrequest", "-n", "rhtap-releng-tenant",
   "-l", "internal-services.appstudio.openshift.io/taskrun-uid=test-task-run", "-o", "json"]' \
   "${WORK_DIR}/get-args.json" > /dev/null
 cmp "${WORK_DIR}/snapshot.json" "${WORK_DIR}/snapshot-original.json"
 cmp "${WORK_DIR}/data.json" "${WORK_DIR}/data-original.json"
 
-# A different worker result proves the caller reads status instead of copying its input.
-write_requests '"quay.io/example/worker-result@sha256:returned"'
-run_caller
-[[ "$(<"${WORK_DIR}/result")" == 'quay.io/example/worker-result@sha256:returned' ]]
-
-# Probe mode forwards signing credentials and the requested operation.
+# A configured recipe cannot silently hand off the original bundle.
 write_requests "${ARTIFACT_JSON}"
-jq -n '{signOptions: {
-  allowedComponents: ["allowed-rpm"],
-  bts: {mode: "probe", probeKeyAlias: "check-secureboot-key"},
-  signKeytab: {
-    principal: "check-principal@IPA.REDHAT.COM",
-    name: "check-keytab",
-    secret: "check-keytab-secret"
-  }
-}}' > "${WORK_DIR}/data.json"
-run_caller
-[[ "$(<"${WORK_DIR}/mode")" == "probe" ]]
-[[ $(wc -c < "${WORK_DIR}/mode") -eq 5 ]]
-check_request_args '["allowed-rpm"]' test-author release-service-account probe \
-  check-secureboot-key "check-principal@IPA.REDHAT.COM" check-keytab check-keytab-secret
+expect_failure 'Worker returned the input for a configured recipe'
+[[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
+write_requests "${RETURNED_JSON}"
 
-# Probe mode requires credentials and attribution before submission.
-jq -n '{signOptions: {bts: {mode: "probe", probeKeyAlias: "check-secureboot-key"}}}' > "${WORK_DIR}/data.json"
-expect_failure 'Probe without signing configuration'
-[[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/mode" ]]
-[[ "$(<"${WORK_DIR}/output")" == *'BTS failed: stage=validate-input exit=1'* ]]
-jq -n '{signOptions: {
-  bts: {mode: "probe", probeKeyAlias: "check-secureboot-key"},
-  signKeytab: {principal: "check-principal@IPA.REDHAT.COM", secret: "check-keytab-secret"}
-}}' > "${WORK_DIR}/data.json"
+# Sign requests require an eligible snapshot component, credentials and attribution.
+for field in '.signOptions.allowedComponents' '.signOptions.signKeytab.secret' '.signOptions.signKeytab.principal'; do
+    jq "del(${field})" "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
+    expect_failure "Signing without ${field}"
+    [[ ! -f "${WORK_DIR}/request-args.json" ]]
+done
+cp "${WORK_DIR}/data-original.json" "${WORK_DIR}/data.json"
 jq -n '{}' > "${WORK_DIR}/release.json"
-expect_failure 'Probe without attribution'
-[[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/mode" ]]
-jq -n '{signOptions: {bts: {mode: "bogus"}}}' > "${WORK_DIR}/data.json"
-expect_failure 'Invalid BTS mode'
-[[ "$(<"${WORK_DIR}/output")" == *'BTS failed: stage=validate-input exit='* ]]
-
-# Missing allowlist/attribution still submits; service account selection matches rh-sign-rpm.
-write_requests "${ARTIFACT_JSON}"
-jq -n '{signOptions: {signPipelineServiceAccount: "bts-test-account"}}' > "${WORK_DIR}/data.json"
-jq -n '{}' > "${WORK_DIR}/release.json"
-run_caller
-[[ "$(<"${WORK_DIR}/output")" == *'Selected snapshot components: []'* ]]
-check_request_args '[]' NOT_ENOUGH_DATA bts-test-account
+expect_failure 'Signing without attribution'
 rm "${WORK_DIR}/release.json"
+expect_failure 'Signing without Release metadata'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+jq -n '{status: {attribution: {author: "test-author"}}}' > "${WORK_DIR}/release.json"
+jq '.signOptions.bts.mode = "probe"' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
+expect_failure 'Retired probe mode'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+jq '.signOptions.bts.manifests = {}' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
+expect_failure 'Malformed recipe'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+jq 'del(.signOptions.signKeytab.name) | .signOptions.signPipelineServiceAccount = "bts-test-account"' \
+  "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
 run_caller
-check_request_args '[]' NOT_ENOUGH_DATA bts-test-account
+check_request_args '["allowed-rpm","absent-rpm"]' test-author bts-test-account \
+  check-principal@IPA.REDHAT.COM keytab check-keytab-secret
 
 # Submission, rejection/execution failure, timeout, and result reads must stop the caller.
 for status in 1 21 22 124 137; do
@@ -208,17 +215,17 @@ for status in False Unknown; do
 done
 
 # Invalid input is distinct from missing signing configuration.
-jq -n '{signOptions: {allowedComponents: "allowed-rpm"}}' > "${WORK_DIR}/data.json"
+jq '.signOptions.allowedComponents = "allowed-rpm"' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
 expect_failure 'Invalid allowlist'
 [[ "$(<"${WORK_DIR}/output")" == *'BTS failed: stage=validate-input exit='* ]]
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
-jq -n '{signOptions: {allowedComponents: false}}' > "${WORK_DIR}/data.json"
+jq '.signOptions.allowedComponents = false' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
 expect_failure 'Boolean allowlist'
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
-jq -n '{signOptions: {signPipelineServiceAccount: []}}' > "${WORK_DIR}/data.json"
+jq '.signOptions.signPipelineServiceAccount = []' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/data.json"
 expect_failure 'Invalid service account'
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
-jq -n '{}' > "${WORK_DIR}/data.json"
+cp "${WORK_DIR}/data-original.json" "${WORK_DIR}/data.json"
 jq -n '{components: [{name: null}]}' > "${WORK_DIR}/snapshot.json"
 expect_failure 'Invalid snapshot'
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
@@ -231,7 +238,9 @@ yq -o=json "${TASK}" | jq -e '
     map({key: .name, value: .value}) | from_entries) as $env |
   $caller.computeResources.limits.memory == "512Mi" and $caller.computeResources.requests.memory == "512Mi" and
   $defaults.requestTimeout == "2100" and $defaults.pipelineTimeout == "0h30m0s" and
-  $defaults.taskTimeout == "0h25m0s" and $defaults.signingRevision == "rok-bts-iterdev" and
+  $defaults.taskTimeout == "0h25m0s" and ($defaults.signingRevision | test("^[a-f0-9]{40}$")) and
+  $defaults.signingRepo == "https://gitlab.cee.redhat.com/signing/signing.git" and
+  ([.spec.results[].name] == ["sourceDataArtifact"]) and
   $env.TASKRUN_UID == "$(context.taskRun.uid)" and
   $env.REQUEST_NAMESPACE == "$(context.taskRun.namespace)" and
   $env.OCI_STORAGE == "$(params.ociStorage)" and
@@ -243,18 +252,22 @@ yq -o=json "${TASK}" | jq -e '
 ' > /dev/null
 
 # Check the actual DAG and result handoff, including promotion isolation.
-yq -o=json "${PIPELINE}" | jq -e '
+yq -o=json "${PIPELINE}" | jq -e \
+  --arg signingRepo "$(yq -r '.spec.params[] | select(.name == "signingRepo").default' "${TASK}")" \
+  --arg signingRevision "$(yq -r '.spec.params[] | select(.name == "signingRevision").default' "${TASK}")" '
+  (.spec.params | map({key: .name, value: .default}) | from_entries) as $defaults |
   .spec.tasks as $tasks |
   ($tasks[] | select(.name == "bts-sign")) as $bts |
   ($tasks[] | select(.name == "push-rpm-to-koji")) as $koji |
   $bts.runAfter == ["verify-conforma"] and
   $koji.runAfter == ["bts-sign"] and
+  $defaults.signingRepo == $signingRepo and $defaults.signingRevision == $signingRevision and
+  ([$bts.params[] | select(.name == "signingRepo") | .value] == ["$(params.signingRepo)"]) and
+  ([$bts.params[] | select(.name == "signingRevision") | .value] == ["$(params.signingRevision)"]) and
   $bts.when == [{input: "$(tasks.collect-task-params.results.extractedValues[3])",
                  operator: "notin", values: ["promote"]}] and
   $koji.when == [{input: "$(tasks.collect-task-params.results.extractedValues[3])",
-                  operator: "notin", values: ["promote"]},
-                 {input: "$(tasks.bts-sign.results.mode)",
-                  operator: "notin", values: ["probe"]}] and
+                  operator: "notin", values: ["promote"]}] and
   ([$bts.params[] | select(.name == "sourceDataArtifact") | .value] ==
     ["$(tasks.reduce-snapshot.results.sourceDataArtifact)"]) and
   ([$bts.params[] | select(.name == "ociStorage") | .value] == ["$(params.ociStorage)"]) and

@@ -9,10 +9,9 @@ spec:
   description: |-
     Submits an InternalRequest for snapshot-based BTS, waits for completion, and returns the
     worker's sourceDataArtifact result. Reads signOptions.allowedComponents, signOptions.bts
-    and signOptions.signKeytab, and Release attribution. In sign mode the mock worker
-    reconstructs selected RPM bundles and returns updated component references. In probe
-    mode the worker makes one raw signing-server request and returns the unchanged release
-    data with probe evidence. The mode result lets the pipeline skip the Koji import.
+    and signOptions.signKeytab, and Release attribution. With no recipe, returns the
+    input artifact without submitting an InternalRequest. With a recipe, requires
+    an updated artifact from the signing worker before downstream import can run.
   params:
     - name: snapshotPath
       type: string
@@ -61,11 +60,11 @@ spec:
     - name: signingRepo
       type: string
       description: Repository containing the internal BTS pipeline and worker task
-      default: https://gitlab.cee.redhat.com/dtodorov/signing.git
+      default: https://gitlab.cee.redhat.com/signing/signing.git
     - name: signingRevision
       type: string
       description: Revision of the internal BTS pipeline and worker task
-      default: rok-bts-iterdev
+      default: f37e5a942f3bf9729108436dfda0113ac705a4ab
     - name: trustedArtifactsDebug
       type: string
       description: Non-empty value enables Trusted Artifact debug logging
@@ -85,10 +84,7 @@ spec:
   results:
     - name: sourceDataArtifact
       type: string
-      description: Trusted Artifact returned by the completed BTS InternalRequest
-    - name: mode
-      type: string
-      description: BTS operation that was requested, sign or probe
+      description: Trusted Artifact returned by the completed BTS InternalRequest, or the input when no recipe is set
   volumes:
     - name: workdir
       emptyDir: {}
@@ -170,8 +166,6 @@ spec:
           value: $(params.trustedArtifactsDebug)
         - name: RESULT_FILE
           value: $(results.sourceDataArtifact.path)
-        - name: MODE_RESULT
-          value: $(results.mode.path)
         - name: SIGNING_REPO
           value: $(params.signingRepo)
         - name: SIGNING_REVISION
@@ -203,6 +197,19 @@ spec:
         printf 'BTS stage=%s namespace=%s pipelineRunUid=%s taskRunUid=%s\n' \
           "${STAGE}" "${REQUEST_NAMESPACE}" "${PIPELINERUN_UID}" "${TASKRUN_UID}"
         : "${SOURCE_DATA_ARTIFACT:?No input Trusted Artifact reference was provided}"
+        HAS_RECIPE=$(jq -er '
+          .signOptions.bts |
+          if . == null or . == {} or . == {"manifests": null} then "false"
+          elif type != "object" then error("signOptions.bts must be an object")
+          elif keys != ["manifests"] then error("signOptions.bts accepts only manifests")
+          elif (.manifests | type == "object" and length > 0) then "true"
+          else error("signOptions.bts.manifests must be a non-empty object") end
+        ' "${DATA_FILE}")
+        if [[ "${HAS_RECIPE}" == "false" ]]; then
+          printf '%s' "${SOURCE_DATA_ARTIFACT}" > "${RESULT_FILE}"
+          printf 'No BTS recipe; returning the input artifact\n'
+          exit 0
+        fi
         ALLOWED_COMPONENTS=$(jq -ce '
           (if .signOptions.allowedComponents == null then [] else .signOptions.allowedComponents end) |
           if type == "array" and all(.[]; type == "string" and length > 0)
@@ -214,6 +221,10 @@ spec:
           then [.[].name | select(. as $name | $allowed | index($name))]
           else error("snapshot components must have non-empty names") end
         ' "${SNAPSHOT_FILE}")
+        if [[ "${SELECTED_COMPONENTS}" == "[]" ]]; then
+          printf 'BTS recipe requires an allowed snapshot component\n' >&2
+          exit 1
+        fi
         REQUESTER="NOT_ENOUGH_DATA"
         if [[ -f "${RELEASE_FILE}" ]]; then
           REQUESTER=$(jq -r '
@@ -222,15 +233,6 @@ spec:
           ' "${RELEASE_FILE}")
         fi
 
-        BTS_MODE=$(jq -er '
-          .signOptions.bts.mode // "sign" |
-          if type == "string" and (. == "sign" or . == "probe") then .
-          else error("signOptions.bts.mode must be sign or probe") end
-        ' "${DATA_FILE}")
-        PROBE_KEY_ALIAS=$(jq -er '
-          .signOptions.bts.probeKeyAlias // "" |
-          if type == "string" then . else error("signOptions.bts.probeKeyAlias must be a string") end
-        ' "${DATA_FILE}")
         KERBEROS_PRINCIPAL=$(jq -er '
           .signOptions.signKeytab.principal // "" |
           if type == "string" then . else error("signOptions.signKeytab.principal must be a string") end
@@ -244,17 +246,14 @@ spec:
           .signOptions.signKeytab.secret // "" |
           if type == "string" then . else error("signOptions.signKeytab.secret must be a string") end
         ' "${DATA_FILE}")
-        if [[ "${BTS_MODE}" == "probe" ]]; then
-          if [[ -z "${KERBEROS_PRINCIPAL}" || -z "${KERBEROS_KEYTAB_SECRET}" ]]; then
-            printf 'BTS probe requires signOptions.signKeytab principal and secret\n' >&2
-            exit 1
-          fi
-          if [[ "${REQUESTER}" == "NOT_ENOUGH_DATA" ]]; then
-            printf 'BTS probe requires Release attribution\n' >&2
-            exit 1
-          fi
+        if [[ -z "${KERBEROS_PRINCIPAL}" || -z "${KERBEROS_KEYTAB_SECRET}" ]]; then
+          printf 'BTS signing requires signOptions.signKeytab principal and secret\n' >&2
+          exit 1
         fi
-        printf '%s' "${BTS_MODE}" > "${MODE_RESULT}"
+        if [[ "${REQUESTER}" == "NOT_ENOUGH_DATA" ]]; then
+          printf 'BTS signing requires Release attribution\n' >&2
+          exit 1
+        fi
 
         SERVICE_ACCOUNT=$(jq -er '
           .signOptions.signPipelineServiceAccount // "release-service-account" |
@@ -266,7 +265,6 @@ spec:
           "${ALLOWED_COMPONENTS}" "${SELECTED_COMPONENTS}"
         # NOTE: explicit allowlist until hub-policy gating is integrated (or some other gating).
         # NOTE: reuse the existing CLI; move orchestration to release-service-utils with real signing.
-        # TODO: validate signing configuration when the worker implements real signing.
         # TODO: add Snapshot CR support and genuine BTS Conforma evidence after real signing exists.
         STAGE=submit-and-wait
         printf 'BTS stage=%s repository=%s revision=%s serviceAccount=%s requester=%s\n' \
@@ -279,8 +277,6 @@ spec:
           -p "data_path=${DATA_PATH}" \
           -p "allowed_components=${ALLOWED_COMPONENTS}" \
           -p "requester=${REQUESTER}" \
-          -p "mode=${BTS_MODE}" \
-          -p "probe_key_alias=${PROBE_KEY_ALIAS}" \
           -p "kerberos_principal=${KERBEROS_PRINCIPAL}" \
           -p "kerberos_keytab=${KERBEROS_KEYTAB}" \
           -p "kerberos_keytab_secret=${KERBEROS_KEYTAB_SECRET}" \
@@ -318,6 +314,10 @@ spec:
           if type == "string" and length > 0 then .
           else error("BTS InternalRequest did not return sourceDataArtifact") end
         ' <<< "${REQUEST}")
+        if [[ "${OUTPUT_ARTIFACT}" == "${SOURCE_DATA_ARTIFACT}" ]]; then
+          printf 'BTS signing returned the input artifact for a configured recipe\n' >&2
+          exit 1
+        fi
         printf 'BTS InternalRequest: %s\nBTS PipelineRun: %s\nReturned artifact: %s\n' \
           "$(jq -r '.metadata.name' <<< "${REQUEST}")" \
           "$(jq -r '.status.pipelineRun' <<< "${REQUEST}")" "${OUTPUT_ARTIFACT}"
