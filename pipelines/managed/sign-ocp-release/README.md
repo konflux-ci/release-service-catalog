@@ -52,7 +52,7 @@ plans must never be passed to the signature publisher.
 Requires the companion utils implementation and an updated utils image pin.
 The managed admission and pipeline/service-account allowlists must permit
 this pipeline. Stage signing with redhate2etesting and an OCP consumer
-verification check are required before replacing the current RADAS calls.
+verification check are required before moving ART's direct signing into Konflux.
 Neither managed admission changes nor a Jenkins integration is included
 
 ## Parameters
