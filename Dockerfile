@@ -1,4 +1,4 @@
-FROM quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+FROM quay.io/redhat-user-workloads-stage/konflux-release-service-tenant/release-service-utils@sha256:da4f609765c0f1749e179d58ba0dda5d26a97037b31c1f9efa2ebf444985ee75
 
 ARG TKN_VERSION=0.40.0
 ARG KUSTOMIZE_VERSION=5.6.0
