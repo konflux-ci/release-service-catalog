@@ -28,6 +28,10 @@ No input signatures are reused. Missing, duplicate, unexpected-key, empty,
 or unparseable signing results fail the task. The internal signing service
 performs cryptographic verification before returning its results.
 
+Both batches use gpgsign. OCP's legacy sha256sum.txt.gpg is a signed
+message containing the checksum text, rather than a detached signature.
+Consumers can verify and extract that text without a separate input file.
+
 This task does not build payloads, extract clients, generate checksums,
 cosign images, or publish files to mirror.openshift.com or Google Storage.
 The caller retains those responsibilities and must preserve the association
