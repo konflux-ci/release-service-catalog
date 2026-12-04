@@ -17,13 +17,11 @@ NO_CVE="true" # Default to true
 
 # Global test matrix to track which tests should be enabled
 declare -gA GLOBAL_TEST_MATRIX=(
-    ["single-happy"]="disabled"
     ["single-staged"]="disabled"
     ["single-prega"]="disabled"
     ["single-hotfix"]="disabled"
     ["single-optin"]="disabled"
     ["multi-optin"]="disabled"
-    ["multi-happy"]="disabled"
     ["multi-staged"]="disabled"
 )
 
@@ -32,12 +30,10 @@ declare -gA GLOBAL_TEST_MATRIX=(
 # scenario never creates its repos/Component CRs and never pollutes another
 # scenario's application with extra components.
 declare -gA SCENARIO_COMPONENTS=(
-    ["single-happy"]="happy_component"
     ["single-staged"]="component"
     ["single-prega"]="component"
     ["single-hotfix"]="component"
     ["single-optin"]="optin_component"
-    ["multi-happy"]="multi_happy_component_1 multi_happy_component_2"
     ["multi-staged"]="multi_staged_component_1 multi_staged_component_2"
     ["multi-optin"]="optin_component_1 optin_component_2"
 )
@@ -47,7 +43,6 @@ declare -gA SCENARIO_COMPONENTS=(
 # listing scenarios, so the group definition lives in one place (here) rather
 # than being duplicated across callers/repos.
 declare -gA FBC_SCENARIO_GROUPS=(
-    ["happy"]="single-happy multi-happy"
     ["optin"]="single-optin multi-optin"
     ["staged"]="single-staged multi-staged"
     ["prega-hotfix"]="single-prega single-hotfix"
@@ -58,9 +53,6 @@ declare -gA FBC_SCENARIO_GROUPS=(
 # Component CRs of components not selected for this run.
 declare -gA COMPONENT_FILES=(
     ["component"]="component.yaml"
-    ["happy_component"]="happy-component.yaml"
-    ["multi_happy_component_1"]="multi-happy-component-1.yaml"
-    ["multi_happy_component_2"]="multi-happy-component-2.yaml"
     ["multi_staged_component_1"]="multi-staged-component-1.yaml"
     ["multi_staged_component_2"]="multi-staged-component-2.yaml"
     ["optin_component"]="optin-component.yaml"
@@ -110,12 +102,10 @@ get_changed_files() {
 
 _reset_fbc_test_matrix() {
     GLOBAL_TEST_MATRIX=(
-        ["single-happy"]="disabled"
         ["single-staged"]="disabled"
         ["single-prega"]="disabled"
         ["single-hotfix"]="disabled"
         ["single-optin"]="disabled"
-        ["multi-happy"]="disabled"
         ["multi-staged"]="disabled"
         ["multi-optin"]="disabled"
     )
@@ -139,7 +129,6 @@ _enable_scenarios_from_changed_files() {
     if [[ "$changed_files" =~ tasks/managed/direct-sign-index-image ]] || \
        [[ "$changed_files" =~ tasks/managed/rh-sign-image-cosign ]]; then
         echo "🎯 Detected signing task changes - enabling core scenarios"
-        GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
         tests_enabled=true
@@ -157,7 +146,6 @@ _enable_scenarios_from_changed_files() {
        [[ "$changed_files" =~ pipelines/internal/update-fbc-catalog ]] || \
        [[ "$changed_files" =~ pipelines/internal/publish-index-image-pipeline ]]; then
         echo "🎯 Detected batching/publishing pipeline changes"
-        GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
         GLOBAL_TEST_MATRIX["single-optin"]="enabled"
@@ -273,7 +261,6 @@ configure_test_matrix() {
     # In this case, we are trusting that this test was executed for a reason.
     if [ "$tests_enabled" = false ]; then
         echo "🎯 No specific patterns detected - enabling full test matrix (safe fallback)"
-        GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
         show_enabled_scenarios "Enabled" GLOBAL_TEST_MATRIX
@@ -376,7 +363,7 @@ trigger_configured_releases() {
     RELEASES_TO_VERIFY=()
     
     # Configure test matrix based on detected changes (skip if already configured)
-    if [ "${GLOBAL_TEST_MATRIX[single-happy]}" = "disabled" ]; then
+    if ! _any_scenario_enabled; then
         echo "🔧 Test matrix not yet configured, configuring now..."
         configure_test_matrix
     else
@@ -394,20 +381,12 @@ trigger_configured_releases() {
             if [ "$mode" = "single" ]; then
                 if [ "$scenario" = "optin" ]; then
                     snapshot_name=$(wait_for_single_component_snapshot "$optin_application_name")
-                elif [ "$scenario" = "happy" ]; then
-                    # happy uses overwrite_from_index, so it has its own component/
-                    # application/snapshot to avoid reusing the non-overwrite builds
-                    snapshot_name=$(wait_for_single_component_snapshot "$happy_application_name")
                 else
                     snapshot_name=$(wait_for_single_component_snapshot)
                 fi
             elif [ "$mode" = "multi" ]; then
                 if [ "$scenario" = "optin" ]; then
                     snapshot_name=$(wait_for_multi_component_snapshot "$multi_optin_application_name")
-                elif [ "$scenario" = "happy" ]; then
-                    # happy uses overwrite_from_index, so it has its own
-                    # application/snapshot to avoid reusing multi-staged's builds
-                    snapshot_name=$(wait_for_multi_component_snapshot "$multi_happy_application_name")
                 elif [ "$scenario" = "staged" ]; then
                     # multi-staged has its own isolated app/pair so single-staged
                     # keeps `component` alone in the default application
@@ -425,10 +404,10 @@ trigger_configured_releases() {
             # Create manual release
             local release_name="fbc-${mode}-${scenario}-${uuid}"
             local release_plan="fbc-release-${scenario}-rp-${uuid}"
-            # multi-optin, multi-happy and multi-staged have isolated apps, so
+            # multi-optin and multi-staged have isolated apps, so
             # they use a dedicated multi-<scenario> ReleasePlan targeting that app
             if [ "$mode" = "multi" ] && \
-               { [ "$scenario" = "optin" ] || [ "$scenario" = "happy" ] || [ "$scenario" = "staged" ]; }; then
+               { [ "$scenario" = "optin" ] || [ "$scenario" = "staged" ]; }; then
             	echo "⏭️ Multi ${scenario} ReleasePlan chosen"
             	local release_plan="fbc-release-${mode}-${scenario}-rp-${uuid}"
             fi
@@ -582,7 +561,7 @@ verify_multi_component_release() {
     local failures=0
     
     # One release component per unique OCP version (target_index) after dedup.
-    # The non-opt-in multi pairs (multi-staged-1/2, multi-happy-1/2) build at
+    # The non-opt-in multi pair (multi-staged-1/2) builds at
     # two distinct OCP versions, so a correct multi release has >= 2 components
     # (one per OCP group). A missing group would drop this below 2. (A future
     # same-OCP batching scenario would yield 1 -- see the README coverage note --

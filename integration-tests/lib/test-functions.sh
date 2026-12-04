@@ -200,8 +200,8 @@ cleanup_resources() {
     # Clean up the component GitHub repositories. Iterate PTSV_COMPONENTS so any
     # component a suite adds is covered automatically (matches how they are
     # created). Deduplicate, since some components share one repo (e.g.
-    # component2 reuses the component repo, multi_happy_component_2 reuses
-    # multi_happy_component_1's) so each repo is deleted only once.
+    # component2 reuses the component repo, multi_staged_component_2 reuses
+    # multi_staged_component_1's) so each repo is deleted only once.
     local _deleted_repos=" "
     for component in ${PTSV_COMPONENTS}; do
       local _rv="${component}_repo_name"
