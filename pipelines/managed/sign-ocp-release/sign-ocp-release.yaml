@@ -1,0 +1,288 @@
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: sign-ocp-release
+  annotations:
+    tekton.dev/pipelines.minVersion: 0.62.0
+    tekton.dev/tags: release
+spec:
+  description: |-
+    Investigate moving OCP payload and checksum signing flows to Konflux.
+
+    ProdSec prefers the managed Konflux signing flow over maintaining signing
+    orchestration in ART. This prototype explores that option with the
+    redhate2etesting key only. It does not enable a production signing migration.
+
+    Verifies access to release resources and InternalRequests, collects release
+    data, and strictly verifies the Snapshot with Conforma before signing.
+    Uses the sign-ocp-release task to return promote-compatible signature files.
+    The final payload images must already be in the Snapshot under their final
+    repository and digest, with provenance satisfying the selected policy.
+    Existing oc-adm-release-new payloads cannot be assumed to meet that policy.
+
+    ## Request and managed configuration
+
+    Set these fields in Release.spec.data (the artifact reference is an example):
+
+    ```yaml
+    ocpSigning:
+      inputArtifact: oci://quay.io/example/signing-input@sha256:<64-hex-digest>
+      dryRun: false
+    ```
+
+    The ReleasePlanAdmission owns the key and client policy:
+
+    ```yaml
+    sign:
+      configMapName: hacbs-signing-pipeline-config-staging-e2e
+    ocpSigning:
+      clientType: ocp
+    ```
+
+    Only the redhate2etesting key is accepted, for both client directory layouts.
+    The signing ConfigMap must provide that test key and its stage Kerberos settings.
+    The Release must have a human attribution author for signing-service audit.
+    The pipeline result sourceDataArtifact identifies the signature output.
+
+    ## Promote integration
+
+    Export release_infos and the exact message_digests list after client
+    extraction. Preserve each release's metadata.version, including the legacy
+    4.11 multi suffix. Do not recursively discover or regenerate checksum files.
+    For skip-mirror-binaries, supply an empty checksum list. For skip-signing,
+    do not create this Release. Keep the existing acceptance timing, cosign
+    signing, and S3/Google Storage publication in the caller. Unsigned dry-run
+    plans must never be passed to the signature publisher.
+
+    ## Deployment prerequisites
+
+    Requires the companion utils implementation and an updated utils image pin.
+    The managed admission and pipeline/service-account allowlists must permit
+    this pipeline. Stage signing with redhate2etesting and an OCP consumer
+    verification check are required before moving ART's direct signing into Konflux.
+    Neither managed admission changes nor a Jenkins integration is included
+  params:
+    - name: release
+      type: string
+      description: The namespaced name (namespace/name) of the Release custom resource initiating this pipeline
+        execution
+    - name: releasePlan
+      type: string
+      description: The namespaced name (namespace/name) of the releasePlan
+    - name: releasePlanAdmission
+      type: string
+      description: The namespaced name (namespace/name) of the releasePlanAdmission
+    - name: releaseServiceConfig
+      type: string
+      description: The namespaced name (namespace/name) of the releaseServiceConfig
+    - name: snapshot
+      type: string
+      description: The namespaced name (namespace/name) of the snapshot
+    - name: enterpriseContractPolicy
+      type: string
+      description: JSON representation of the EnterpriseContractPolicy
+    - name: enterpriseContractExtraRuleData
+      type: string
+      description: 'Extra rule data to be merged into the policy specified in params.enterpriseContractPolicy. Use
+        syntax
+
+        "key1=value1,key2=value2..."
+
+        '
+      default: pipeline_intention=release
+    - name: taskGitUrl
+      type: string
+      description: The url to the git repo where the release-service-catalog tasks to be used are stored
+      default: https://github.com/konflux-ci/release-service-catalog.git
+    - name: taskGitRevision
+      type: string
+      description: The revision in the taskGitUrl repo to be used
+    - name: ociStorage
+      type: string
+      description: The OCI repository where the Trusted Artifacts are stored
+      default: quay.io/konflux-ci/release-service-trusted-artifacts
+    - name: trustedArtifactsDebug
+      description: Flag to enable debug logging in trusted artifacts. Set to a non-empty string to enable
+      type: string
+      default: ''
+    - name: dataDir
+      description: The location where data will be stored
+      type: string
+      default: /var/workdir/release
+    - name: orasOptions
+      type: string
+      description: Options passed to Trusted Artifact operations
+      default: ''
+  results:
+    - name: sourceDataArtifact
+      description: Trusted Artifact containing the signature files or unsigned dry-run plan
+      value: $(tasks.sign-ocp-release.results.sourceDataArtifact)
+  tasks:
+    - name: verify-access-to-resources
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/verify-access-to-resources/verify-access-to-resources.yaml
+      params:
+        - name: release
+          value: $(params.release)
+        - name: releasePlan
+          value: $(params.releasePlan)
+        - name: releasePlanAdmission
+          value: $(params.releasePlanAdmission)
+        - name: releaseServiceConfig
+          value: $(params.releaseServiceConfig)
+        - name: snapshot
+          value: $(params.snapshot)
+        - name: requireInternalServices
+          value: 'true'
+    - name: collect-data
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/collect-data/collect-data.yaml
+      params:
+        - name: release
+          value: $(params.release)
+        - name: releasePlan
+          value: $(params.releasePlan)
+        - name: releasePlanAdmission
+          value: $(params.releasePlanAdmission)
+        - name: releaseServiceConfig
+          value: $(params.releaseServiceConfig)
+        - name: snapshot
+          value: $(params.snapshot)
+        - name: subdirectory
+          value: $(context.pipelineRun.uid)
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: trustedArtifactsDebug
+          value: $(params.trustedArtifactsDebug)
+        - name: taskGitUrl
+          value: $(params.taskGitUrl)
+        - name: taskGitRevision
+          value: $(params.taskGitRevision)
+        - name: orasOptions
+          value: $(params.orasOptions)
+      runAfter:
+        - verify-access-to-resources
+    - name: collect-signing-params
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/collect-signing-params/collect-signing-params.yaml
+      runAfter:
+        - collect-data
+    - name: verify-conforma
+      timeout: 4h00m0s
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: https://github.com/conforma/tekton-catalog
+          - name: revision
+            value: c424bc599b295c65a231e02b5ef5febd3a081e0a
+          - name: pathInRepo
+            value: tasks/verify-conforma-konflux-ta/0.1/verify-conforma-konflux-ta.yaml
+      params:
+        - name: SNAPSHOT_FILENAME
+          value: $(tasks.collect-data.results.snapshotSpec)
+        - name: SSL_CERT_DIR
+          value: /var/run/secrets/kubernetes.io/serviceaccount
+        - name: POLICY_CONFIGURATION
+          value: $(params.enterpriseContractPolicy)
+        - name: STRICT
+          value: 'true'
+        - name: IGNORE_REKOR
+          value: 'true'
+        - name: EXTRA_RULE_DATA
+          value: $(params.enterpriseContractExtraRuleData)
+        - name: WORKERS
+          value: '4'
+        - name: SOURCE_DATA_ARTIFACT
+          value: $(tasks.collect-data.results.sourceDataArtifact)
+        - name: COLLECTOR_DATA
+          value: /var/workdir/conforma/$(tasks.collect-data.results.data)
+        - name: TRUSTED_ARTIFACTS_DEBUG
+          value: $(params.trustedArtifactsDebug)
+        - name: CERTIFICATE_IDENTITY
+          value: $(tasks.collect-signing-params.results.tektonChainsIdentity)
+        - name: CERTIFICATE_OIDC_ISSUER
+          value: $(tasks.collect-signing-params.results.defaultOIDCIssuer)
+        - name: TUF_MIRROR
+          value: $(tasks.collect-signing-params.results.tufUrl)
+        - name: REKOR_HOST
+          value: $(tasks.collect-signing-params.results.rekorUrl)
+      runAfter:
+        - collect-data
+        - collect-signing-params
+    - name: sign-ocp-release
+      timeout: 2h0m0s
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/sign-ocp-release/sign-ocp-release.yaml
+      params:
+        - name: dataPath
+          value: $(tasks.collect-data.results.data)
+        - name: releasePath
+          value: $(tasks.collect-data.results.release)
+        - name: releasePlanAdmissionPath
+          value: $(tasks.collect-data.results.releasePlanAdmission)
+        - name: snapshotPath
+          value: $(tasks.collect-data.results.snapshotSpec)
+        - name: sourceDataArtifact
+          value: $(tasks.collect-data.results.sourceDataArtifact)
+        - name: pipelineRunUid
+          value: $(context.pipelineRun.uid)
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: orasOptions
+          value: $(params.orasOptions)
+        - name: trustedArtifactsDebug
+          value: $(params.trustedArtifactsDebug)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: taskGitUrl
+          value: $(params.taskGitUrl)
+        - name: taskGitRevision
+          value: $(params.taskGitRevision)
+      runAfter:
+        - verify-conforma
+  finally:
+    - name: cleanup-internal-requests
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: tasks/managed/cleanup-internal-requests/cleanup-internal-requests.yaml
+      params:
+        - name: pipelineRunUid
+          value: $(context.pipelineRun.uid)
