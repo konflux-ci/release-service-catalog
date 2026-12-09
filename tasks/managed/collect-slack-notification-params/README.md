@@ -1,15 +1,18 @@
 # collect-slack-notification-params
 
-Tekton task that collects slack configuration options from Release CRs and the data file. A formatted message is
-emitted as a task result for downstream tasks to use.
+Tekton task that collects Slack configuration from the ReleasePlanAdmission and builds a notification from the
+Release and Snapshot resources. A formatted message is emitted as a task result for downstream tasks to use.
 
 ## Parameters
 
 | Name                    | Description                                                                                                                | Optional | Default value                                                      |
 |-------------------------|----------------------------------------------------------------------------------------------------------------------------|----------|--------------------------------------------------------------------|
-| releasePath             | Path to the JSON string of the Release CR                                                                                  | No       | -                                                                  |
-| snapshotPath            | Path to the JSON string of the mapped Snapshot spec in the data workspace                                                  | No       | -                                                                  |
-| dataPath                | Path to the JSON string of the merged data containing the configuration options to use                                     | No       | -                                                                  |
+| release                 | Namespace/name of the Release resource                                                                                     | Yes      | ""                                                                 |
+| releasePlanAdmission    | Namespace/name of the ReleasePlanAdmission resource                                                                        | Yes      | ""                                                                 |
+| snapshot                | Namespace/name of the Snapshot resource                                                                                    | Yes      | ""                                                                 |
+| releasePath             | Legacy path to the JSON string of the Release CR                                                                           | Yes      | ""                                                                 |
+| snapshotPath            | Legacy path to the JSON string of the mapped Snapshot spec                                                                 | Yes      | ""                                                                 |
+| dataPath                | Legacy path to the JSON string of the merged data                                                                          | Yes      | ""                                                                 |
 | hacUrl                  | Root URL of HAC UI (hybrid access console)                                                                                 | Yes      | https://console.redhat.com/preview/application-pipeline/workspaces |
 | ociStorage              | The OCI repository where the Trusted Artifacts are stored                                                                  | Yes      | empty                                                              |
 | sourceDataArtifact      | The source data artifact from the previous task                                                                            | Yes      | ""                                                                 |
