@@ -1,0 +1,120 @@
+---
+# One-time builder for a signed disk.vhd.gz. stone-stg-rh01 has no build-vm-image
+# pipeline in build-pipeline-config, so this pipeline calls the task directly.
+# Start it as a Konflux component build so Tekton Chains signs IMAGE_URL@IMAGE_DIGEST.
+# The component git url and revision must be the ones recorded in CHAINS-GIT_URL and
+# CHAINS-GIT_COMMIT. The e2e then pins that digest and does not run this again.
+#
+# Bundle push, same pattern as the helm-chart e2e pipeline:
+#   tkn bundle push <registry>/pipeline-build-vm-disk-image:latest \
+#     -f integration-tests/push-disk-images-to-marketplaces/resources/build/build-vm-disk-image-pipeline.yaml
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: build-vm-disk-image
+  labels:
+    pipelines.openshift.io/used-by: build-cloud
+    pipelines.openshift.io/runtime: generic
+    pipelines.openshift.io/strategy: disk-image
+spec:
+  description: |
+    Build one VHD disk with build-vm-image from the public centos-bootc image.
+    The pushed artifact is disk.vhd.gz.
+  params:
+    - name: git-url
+      description: Repository that contains bib.yaml
+      type: string
+    - name: revision
+      description: Git revision of the source repository
+      type: string
+      default: ""
+    - name: output-image
+      description: Registry image the disk artifact is pushed to
+      type: string
+    - name: image-expires-after
+      description: Expiration of the trusted-artifact clone
+      type: string
+      default: ""
+    - name: platform
+      description: Platform passed to build-vm-image. The multi-platform controller provisions the host.
+      type: string
+      default: linux/amd64
+    - name: image-type
+      description: build-vm-image IMAGE_TYPE. vhd publishes disk.vhd.gz.
+      type: string
+      default: vhd
+    - name: bib-config-file
+      description: Path of bib.yaml inside the cloned repository
+      type: string
+      default: integration-tests/push-disk-images-to-marketplaces/resources/build/source/bib.yaml
+    - name: skip-sbom
+      description: Skip SBOM download and attach. The disk artifact is still pushed.
+      type: string
+      default: "true"
+  results:
+    - name: IMAGE_URL
+      description: Registry repository of the pushed disk artifact
+      value: $(tasks.build-vm-image.results.IMAGE_URL)
+    - name: IMAGE_DIGEST
+      description: Digest of the pushed disk artifact
+      value: $(tasks.build-vm-image.results.IMAGE_DIGEST)
+    - name: IMAGE_REFERENCE
+      description: IMAGE_URL@IMAGE_DIGEST to pin in the e2e snapshot
+      value: $(tasks.build-vm-image.results.IMAGE_REFERENCE)
+    - name: CHAINS-GIT_URL
+      description: Git URL the signature is bound to
+      value: $(tasks.clone-repository.results.url)
+    - name: CHAINS-GIT_COMMIT
+      description: Git commit the signature is bound to
+      value: $(tasks.clone-repository.results.commit)
+  workspaces:
+    - name: git-auth
+      optional: true
+  tasks:
+    - name: clone-repository
+      taskRef:
+        resolver: bundles
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone-oci-ta
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-git-clone-oci-ta:0.1@sha256:2c388d28651457db60bb90287e7d8c3680303197196e4476878d98d81e8b6dc9
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        - name: ociStorage
+          value: $(params.output-image).git
+        - name: ociArtifactExpiresAfter
+          value: $(params.image-expires-after)
+      workspaces:
+        - name: basic-auth
+          workspace: git-auth
+    - name: build-vm-image
+      runAfter:
+        - clone-repository
+      taskRef:
+        resolver: bundles
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: build-vm-image
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-build-vm-image:0.3@sha256:1f7d3c06136198f901b108a41500cd026a842138e8754bff87fee9b741e3669d
+      params:
+        - name: PLATFORM
+          value: $(params.platform)
+        - name: OUTPUT_IMAGE
+          value: $(params.output-image)
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        - name: IMAGE_TYPE
+          value: $(params.image-type)
+        - name: BIB_CONFIG_FILE
+          value: $(params.bib-config-file)
+        - name: SKIP_SBOM_GENERATION
+          value: $(params.skip-sbom)
