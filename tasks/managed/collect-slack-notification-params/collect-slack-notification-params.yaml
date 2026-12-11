@@ -8,69 +8,30 @@ metadata:
     tekton.dev/tags: release
 spec:
   description: |-
-    Tekton task that collects Slack configuration from the ReleasePlanAdmission and builds a notification from the
-    Release and Snapshot resources. A formatted message is emitted as a task result for downstream tasks to use.
+    Tekton task that collects the Slack configuration from the release resources and builds a notification from the
+    Release resource. The data of the collectors, the Release, the ReleasePlan and the ReleasePlanAdmission are read
+    directly from the cluster and merged with the same precedence collect-data uses, so the task has no dependency
+    on the collect-data results and can run in a pipeline finally block. The application named in the message and
+    in its links is read from the Snapshot being released. A formatted message is emitted as a task result for
+    downstream tasks to use.
   params:
     - name: release
       type: string
       description: Namespace/name of the Release resource
-      default: ""
+    - name: releasePlan
+      type: string
+      description: Namespace/name of the ReleasePlan resource
     - name: releasePlanAdmission
       type: string
       description: Namespace/name of the ReleasePlanAdmission resource
-      default: ""
     - name: snapshot
       type: string
-      description: Namespace/name of the Snapshot resource
-      default: ""
-    - name: releasePath
-      type: string
-      description: Legacy path to the JSON string of the Release CR
-      default: ""
-    - name: snapshotPath
-      description: Legacy path to the JSON string of the mapped Snapshot spec
-      type: string
-      default: ""
-    - name: dataPath
-      type: string
-      description: Legacy path to the JSON string of the merged data
+      description: Namespace/name of the Snapshot resource. Defaults to the Snapshot the Release refers to
       default: ""
     - name: hacUrl
       type: string
       description: Root URL of HAC UI (hybrid access console)
       default: "https://console.redhat.com/preview/application-pipeline/workspaces"
-    - name: ociStorage
-      description: The OCI repository where the Trusted Artifacts are stored
-      type: string
-      default: "empty"
-    - name: sourceDataArtifact
-      description: The source data artifact from the previous task
-      type: string
-      default: ""
-    - name: orasOptions
-      description: oras options to pass to Trusted Artifacts calls
-      type: string
-      default: ""
-    - name: ociArtifactExpiresAfter
-      description: >-
-        Expiration date for the trusted artifacts created in the OCI repository.
-        An empty string means the artifacts do not expire
-      type: string
-      default: "1d"
-    - name: trustedArtifactsDebug
-      description: Flag to enable debug logging in trusted artifacts. Set to a non-empty string to enable
-      type: string
-      default: ""
-    - name: dataDir
-      description: The location where data will be stored
-      type: string
-      default: /var/workdir/release
-    - name: taskGitUrl
-      type: string
-      description: The url to the git repo where the release-service-catalog tasks and stepactions to be used are stored
-    - name: taskGitRevision
-      type: string
-      description: The revision in the taskGitUrl repo to be used
     - name: caTrustConfigMapName
       type: string
       description: The name of the ConfigMap to read CA bundle data from
@@ -89,12 +50,7 @@ spec:
     - name: slack-notification-secret-keyname
       type: string
       description: Name of key within secret which contains webhook URL
-    - name: sourceDataArtifact
-      type: string
-      description: Produced trusted data artifact
   volumes:
-    - name: workdir
-      emptyDir: {}
     - name: trusted-ca
       configMap:
         name: $(params.caTrustConfigMapName)
@@ -104,42 +60,12 @@ spec:
         optional: true
   stepTemplate:
     volumeMounts:
-      - mountPath: /var/workdir
-        name: workdir
       - name: trusted-ca
         mountPath: /mnt/trusted-ca
         readOnly: true
-    env:
-      - name: IMAGE_EXPIRES_AFTER
-        value: $(params.ociArtifactExpiresAfter)
-      - name: "ORAS_OPTIONS"
-        value: "$(params.orasOptions)"
-      - name: "DEBUG"
-        value: "$(params.trustedArtifactsDebug)"
     securityContext:
       runAsUser: 1001
   steps:
-    - name: use-trusted-artifact
-      computeResources:
-        limits:
-          memory: 32Mi
-        requests:
-          memory: 32Mi
-          cpu: 20m
-      ref:
-        resolver: "git"
-        params:
-          - name: url
-            value: $(params.taskGitUrl)
-          - name: revision
-            value: $(params.taskGitRevision)
-          - name: pathInRepo
-            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
-      params:
-        - name: workDir
-          value: $(params.dataDir)
-        - name: sourceDataArtifact
-          value: $(params.sourceDataArtifact)
     - name: create-message
       image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
       computeResources:
@@ -149,20 +75,14 @@ spec:
           memory: 128Mi
           cpu: 50m
       env:
-        - name: PARAM_RELEASE
+        - name: RELEASE
           value: $(params.release)
-        - name: PARAM_RELEASE_PLAN_ADMISSION
+        - name: RELEASE_PLAN
+          value: $(params.releasePlan)
+        - name: RELEASE_PLAN_ADMISSION
           value: $(params.releasePlanAdmission)
-        - name: PARAM_SNAPSHOT
+        - name: SNAPSHOT
           value: $(params.snapshot)
-        - name: DATA_DIR
-          value: $(params.dataDir)
-        - name: DATA_PATH
-          value: $(params.dataPath)
-        - name: SNAPSHOT_PATH
-          value: $(params.snapshotPath)
-        - name: RELEASE_PATH
-          value: $(params.releasePath)
         - name: HAC_URL
           value: $(params.hacUrl)
         - name: RESULT_MESSAGE
@@ -176,26 +96,3 @@ spec:
         - -u
         - -m
         - release_service_utils.tasks.managed.collect_slack_notification_params
-    - name: create-trusted-artifact
-      computeResources:
-        limits:
-          memory: 128Mi
-        requests:
-          memory: 128Mi
-          cpu: 250m
-      ref:
-        resolver: "git"
-        params:
-          - name: url
-            value: "$(params.taskGitUrl)"
-          - name: revision
-            value: "$(params.taskGitRevision)"
-          - name: pathInRepo
-            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
-      params:
-        - name: ociStorage
-          value: $(params.ociStorage)
-        - name: workDir
-          value: $(params.dataDir)
-        - name: sourceDataArtifact
-          value: $(results.sourceDataArtifact.path)

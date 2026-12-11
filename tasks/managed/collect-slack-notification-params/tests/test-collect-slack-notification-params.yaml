@@ -5,141 +5,101 @@ metadata:
   name: test-collect-slack-notification-params
 spec:
   description: |
-    Run the collect-slack-notification-params task and verify the results
-  params:
-    - name: ociStorage
-      description: The OCI repository where the Trusted Artifacts are stored.
-      type: string
-    - name: ociArtifactExpiresAfter
-      description: Expiration date for the trusted artifacts created in the
-        OCI repository. An empty string means the artifacts do not expire.
-      type: string
-      default: "1d"
-    - name: orasOptions
-      description: oras options to pass to Trusted Artifacts calls
-      type: string
-      default: "--insecure"
-    - name: trustedArtifactsDebug
-      description: Flag to enable debug logging in trusted artifacts. Set to a non-empty string to enable.
-      type: string
-      default: ""
-    - name: dataDir
-      description: The location where data will be stored
-      type: string
+    Run the collect-slack-notification-params task with the Slack configuration spread across the collectors,
+    the ReleasePlan and the ReleasePlanAdmission, with a Release that carries no application labels, and verify
+    that the results name the application of the Snapshot
   tasks:
     - name: setup
       taskSpec:
-        results:
-          - name: sourceDataArtifact
-            type: string
-        volumes:
-          - name: workdir
-            emptyDir: {}
-        stepTemplate:
-          volumeMounts:
-            - mountPath: /var/workdir
-              name: workdir
-          env:
-            - name: IMAGE_EXPIRES_AFTER
-              value: $(params.ociArtifactExpiresAfter)
-            - name: "ORAS_OPTIONS"
-              value: "$(params.orasOptions)"
-            - name: "DEBUG"
-              value: "$(params.trustedArtifactsDebug)"
         steps:
-          - name: setup-values
+          - name: create-crs
             image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
             script: |
-              #!/usr/bin/env sh
+              #!/usr/bin/env bash
               set -eux
 
-              mkdir -p "$(params.dataDir)/$(context.pipelineRun.uid)"
-              cat > "$(params.dataDir)/$(context.pipelineRun.uid)/data.json" << EOF
-              {
-                "slack": {
-                  "slack-notification-secret": "my-secret",
-                  "slack-webhook-notification-secret-keyname": "my-keyname"
-                }
-              }
+              # The Release carries no application labels on purpose: the
+              # application has to come from the Snapshot.
+              cat > release.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: Release
+              metadata:
+                name: slack-release-sample
+                namespace: default
+              spec:
+                snapshot: slack-snapshot-sample
+                releasePlan: slack-releaseplan-sample
               EOF
-              cat > "$(params.dataDir)/$(context.pipelineRun.uid)/snapshot.json" << EOF
-              {
-                "componentGroup": "myapp",
-                "components": [
-                  {
-                    "name": "comp",
-                    "containerImage": "registry.io/image:tag"
-                  }
-                ]
-              }
+              kubectl apply -f release.yaml
+
+              # The key name is only provided by a collector, so the task has to
+              # inherit it instead of reading the admission alone.
+              status='
+                {"target":"managed-release-team-tenant",
+                "managedProcessing":{"pipelineRun":"release-pipelinerun-q5phc"},
+                "collectors":{"managed":{"slack-collector":{"slack":
+                {"slack-webhook-notification-secret-keyname":"my-keyname"}}}}}
+              '
+              kubectl patch Release slack-release-sample --type=merge --subresource status --patch \
+                "status: $status"
+
+              # The secret name is set on the ReleasePlan and overridden by the
+              # ReleasePlanAdmission below.
+              cat > releaseplan.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: ReleasePlan
+              metadata:
+                name: slack-releaseplan-sample
+                namespace: default
+              spec:
+                application: myapp
+                target: managed-release-team-tenant
+                data:
+                  slack:
+                    slack-notification-secret: release-plan-secret
               EOF
-              cat > "$(params.dataDir)/$(context.pipelineRun.uid)/release.json" << EOF
-              {
-                "kind": "Release",
-                "metadata": {
-                  "labels": {
-                    "release.appstudio.openshift.io/automated": "true"
-                  },
-                  "name": "release-123",
-                  "namespace": "dev-release-team-tenant"
-                },
-                "spec": {
-                  "releasePlan": "rh-push-to-registry-redhat-io-test-rp",
-                  "snapshot": "rh-push-to-registry-redhat-iotest-qdfw5"
-                },
-                "status": {
-                  "attribution": {
-                    "author": "shebert",
-                    "standingAuthorization": true
-                  },
-                  "automated": true,
-                  "completionTime": "2023-11-02T03:43:35Z",
-                  "managedProcessing": {
-                    "completionTime": "2023-11-02T03:43:35Z",
-                    "pipelineRun": "managed-release-team-tenant/release-pipelinerun-q5phc",
-                    "startTime": "2023-11-02T03:41:23Z"
-                  },
-                  "startTime": "2023-11-02T03:41:23Z",
-                  "target": "managed-release-team-tenant"
-                }
-              }
+              kubectl apply -f releaseplan.yaml
+
+              cat > releaseplanadmission.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: ReleasePlanAdmission
+              metadata:
+                name: slack-releaseplanadmission-sample
+                namespace: default
+              spec:
+                applications:
+                  - myapp
+                origin: dev-release-team-tenant
+                data:
+                  slack:
+                    slack-notification-secret: my-secret
               EOF
-          - name: create-trusted-artifact
-            ref:
-              name: create-trusted-artifact
-            params:
-              - name: ociStorage
-                value: $(params.ociStorage)
-              - name: workDir
-                value: $(params.dataDir)
-              - name: sourceDataArtifact
-                value: $(results.sourceDataArtifact.path)
+              kubectl apply -f releaseplanadmission.yaml
+
+              # Only spec.application is set, so the task has to apply the same
+              # componentGroup fallback collect-data applies.
+              cat > snapshot.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: Snapshot
+              metadata:
+                name: slack-snapshot-sample
+                namespace: default
+              spec:
+                application: myapp
+              EOF
+              kubectl apply -f snapshot.yaml
     - name: run-task
       taskRef:
         name: collect-slack-notification-params
       params:
-        - name: releasePath
-          value: $(context.pipelineRun.uid)/release.json
-        - name: snapshotPath
-          value: $(context.pipelineRun.uid)/snapshot.json
-        - name: dataPath
-          value: $(context.pipelineRun.uid)/data.json
+        - name: release
+          value: default/slack-release-sample
+        - name: releasePlan
+          value: default/slack-releaseplan-sample
+        - name: releasePlanAdmission
+          value: default/slack-releaseplanadmission-sample
         - name: hacUrl
           value: "https://my.website.ca"
-        - name: ociStorage
-          value: $(params.ociStorage)
-        - name: orasOptions
-          value: $(params.orasOptions)
-        - name: sourceDataArtifact
-          value: "$(tasks.setup.results.sourceDataArtifact)=$(params.dataDir)"
-        - name: dataDir
-          value: $(params.dataDir)
-        - name: trustedArtifactsDebug
-          value: $(params.trustedArtifactsDebug)
-        - name: taskGitUrl
-          value: "http://localhost"
-        - name: taskGitRevision
-          value: "main"
       runAfter:
         - setup
     - name: check-result
@@ -172,9 +132,11 @@ spec:
               #!/usr/bin/env sh
               set -eux
 
-              echo $MESSAGE
-              echo $MESSAGE | grep -q "dev-release-team/myapp/release-123"
-              echo $MESSAGE | grep -q "https://my.website.ca/managed-release-team/applications/myapp/pipelineruns"
+              echo "$MESSAGE"
+              echo "$MESSAGE" | grep -q "default/myapp/slack-release-sample"
+              echo "$MESSAGE" | grep -q \
+                "https://my.website.ca/default/applications/myapp/releases/slack-release-sample"
+              echo "$MESSAGE" | grep -q "https://my.website.ca/managed-release-team/applications/myapp/pipelineruns"
 
               test "$SECRET" = "my-secret"
               test "$KEYNAME" = "my-keyname"
