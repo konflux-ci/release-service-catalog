@@ -347,6 +347,7 @@ spec:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
             script: |
+              #!/usr/bin/env bash
               #
               # Why are we doing this?
               # - When pushing new changes to a PR, the integration-service
@@ -402,15 +403,23 @@ spec:
               decrypt_secrets "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)"
 
               tmpDir=$(mktemp -d)
+              # Resolve external resource symlinks before kustomize (same as suite
+              # setup). Suites that share manifests via symlink (e.g.
+              # rh-direct-sign-image-batch-concurrency) otherwise fail this
+              # cancellation cleanup because kustomize refuses out-of-root links.
+              suite_dir="/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)"
+              resolve_symlinks_for_kustomize "${suite_dir}/resources/tenant" "${tmpDir}/tenant"
+              resolve_symlinks_for_kustomize "${suite_dir}/resources/managed" "${tmpDir}/managed"
+
               # we need to rebuild the resources (without applying them)
               # so that we can use their names to delete them
               #
               echo "Building tenant resources to prepare for deletion..."
-              kustomize build "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)/resources/tenant" \
+              kustomize build "${tmpDir}/tenant" \
                 | envsubst > "$tmpDir/tenant-resources.yaml"
 
               echo "Building managed resources to prepare for deletion..."
-              kustomize build "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)/resources/managed" \
+              kustomize build "${tmpDir}/managed" \
                 | envsubst > "$tmpDir/managed-resources.yaml"
 
               # actually delete the k8s resources and ignore failures since
@@ -430,4 +439,37 @@ spec:
                 kubectl delete release -n "${tenant_namespace}" \
                   -l test-run-uuid="${uuid}" \
                   --ignore-not-found || echo "Warning: Failed to delete some Release CRs"
+              fi
+
+              # ImageRepository objects created by the image controller may have
+              # no ownerReferences, so deleting the Components above does not
+              # cascade-delete them. Remove them per PTSV component (same as
+              # suite cleanup / fbc staging cancellation fallback).
+              if [ -n "$tenant_namespace" ]; then
+                for _c in ${PTSV_COMPONENTS:-component}; do
+                  _nv="${_c}_name"
+                  _comp="${!_nv}"
+                  if [ -n "${_comp}" ]; then
+                    echo "Deleting ImageRepository for component ${_comp}..."
+                    kubectl delete imagerepository -n "${tenant_namespace}" \
+                      -l "appstudio.redhat.com/component=${_comp}" \
+                      --ignore-not-found || echo "Warning: Failed to delete ImageRepository for ${_comp}"
+                  fi
+                done
+              fi
+
+              # Remove PaC webhook secret entries so a cancelled run after the
+              # component build does not leave keys that accumulate toward the
+              # etcd size limit (same as suite cleanup_resources).
+              if [ -n "$tenant_namespace" ]; then
+                for _c in ${PTSV_COMPONENTS:-component}; do
+                  _gv="${_c}_git_url"
+                  _git_url="${!_gv}"
+                  if [ -n "${_git_url}" ]; then
+                    echo "Removing webhook secret entry for ${_git_url}..."
+                    "/home/e2e/tests/scripts/remove-webhook-secret-entry.sh" \
+                      "${tenant_namespace}" "${_git_url}" \
+                      || echo "Warning: Failed to remove webhook secret entry for ${_git_url}"
+                  fi
+                done
               fi
