@@ -29,14 +29,12 @@ The FBC release test follows this specific workflow:
 The following scenarios are tested
 
 ### single component:
-- single component happy path (`single-happy`)
 - single component "staged" index (`single-staged`)
 - single component Pre-GA index (`single-prega`)
 - single component hotfix index (`single-hotfix`)
 - single opt-in component happy path (`single-optin`)
 
 ### multi components:
-- multi components happy path (`multi-happy`)
 - multi components "staged" index (`multi-staged`)
 - multi opt-in components happy path (`multi-optin`)
 
@@ -62,9 +60,7 @@ Which component each scenario uses:
 | Scenario | Application | Component(s) |
 |----------|-------------|--------------|
 | `single-staged`, `single-prega`, `single-hotfix` | default | `component` |
-| `single-happy` | isolated (happy) | `happy-component` |
 | `multi-staged` | isolated (multi-staged) | `multi-staged-component-1` + `multi-staged-component-2` |
-| `multi-happy` | isolated (multi-happy) | `multi-happy-component-1` + `multi-happy-component-2` |
 | `single-optin` | optin | `optin-component` |
 | `multi-optin` | multi-optin | `multi-optin-component-1` + `multi-optin-component-2` |
 
@@ -80,7 +76,7 @@ other's builds.
 - That reuse is **correct** for the non-overwrite scenarios
   (`staged`/`prega`/`hotfix`): they issue the identical "add fragments to
   from_index" IIB operation, so sharing a build is fine (and saves work).
-- It is **wrong** for the GA "happy" scenarios: they set
+- It is **wrong** for the GA opt-in scenarios: they set
   `overwrite_from_index=true`, and reusing a non-overwrite build makes
   `update-fbc-catalog` fail `validate_index_image` (`index_image != from_index`).
 
@@ -91,10 +87,9 @@ across `from_index` values and to avoid reusing builds from previous CI runs.
 
 > **Limitation (all-in-one run):** the OCP pool is smaller than the number of
 > scenarios, so in a single run **not every overwrite scenario gets a unique
-> `from_index`** — e.g. `single-happy` currently shares
-> `iib-preview-rhtap:<OCP>` with the non-overwrite single scenarios, and
-> `single-optin`/`multi-optin-1` share one too. Cross-scenario *build* reuse is
-> still prevented (distinct fragments → distinct reuse key), but an overwrite
+> `from_index`** — e.g. `single-optin`/`multi-optin-1` share one.
+> Cross-scenario *build* reuse is still prevented (distinct fragments →
+> distinct reuse key), but an overwrite
 > release can touch a `from_index` another scenario is reading. Full per-scenario
 > `from_index` isolation comes with the **per-scenario split** (running each
 > scenario as its own integration test / run), which is the planned direction.
