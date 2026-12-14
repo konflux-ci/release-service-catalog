@@ -6,8 +6,8 @@ metadata:
 spec:
   description: |
     Run the collect-slack-notification-params task with the Slack configuration spread across the collectors,
-    the ReleasePlan and the ReleasePlanAdmission, with a Release that carries no application labels, and verify
-    that the results name the application of the Snapshot
+    the ReleasePlan and the ReleasePlanAdmission, and verify that each setting is inherited from whichever
+    resource provides it and that the ReleasePlanAdmission wins where they disagree
   tasks:
     - name: setup
       taskSpec:
@@ -18,8 +18,6 @@ spec:
               #!/usr/bin/env bash
               set -eux
 
-              # The Release carries no application labels on purpose: the
-              # application has to come from the Snapshot.
               cat > release.yaml << EOF
               apiVersion: appstudio.redhat.com/v1alpha1
               kind: Release
@@ -35,9 +33,7 @@ spec:
               # The key name is only provided by a collector, so the task has to
               # inherit it instead of reading the admission alone.
               status='
-                {"target":"managed-release-team-tenant",
-                "managedProcessing":{"pipelineRun":"release-pipelinerun-q5phc"},
-                "collectors":{"managed":{"slack-collector":{"slack":
+                {"collectors":{"managed":{"slack-collector":{"slack":
                 {"slack-webhook-notification-secret-keyname":"my-keyname"}}}}}
               '
               kubectl patch Release slack-release-sample --type=merge --subresource status --patch \
@@ -75,19 +71,6 @@ spec:
                     slack-notification-secret: my-secret
               EOF
               kubectl apply -f releaseplanadmission.yaml
-
-              # Only spec.application is set, so the task has to apply the same
-              # componentGroup fallback collect-data applies.
-              cat > snapshot.yaml << EOF
-              apiVersion: appstudio.redhat.com/v1alpha1
-              kind: Snapshot
-              metadata:
-                name: slack-snapshot-sample
-                namespace: default
-              spec:
-                application: myapp
-              EOF
-              kubectl apply -f snapshot.yaml
     - name: run-task
       taskRef:
         name: collect-slack-notification-params
@@ -98,22 +81,16 @@ spec:
           value: default/slack-releaseplan-sample
         - name: releasePlanAdmission
           value: default/slack-releaseplanadmission-sample
-        - name: hacUrl
-          value: "https://my.website.ca"
       runAfter:
         - setup
     - name: check-result
       params:
-        - name: message
-          value: $(tasks.run-task.results.message)
         - name: slack-notification-secret
           value: $(tasks.run-task.results.slack-notification-secret)
         - name: slack-notification-secret-keyname
           value: $(tasks.run-task.results.slack-notification-secret-keyname)
       taskSpec:
         params:
-          - name: message
-            type: string
           - name: slack-notification-secret
             type: string
           - name: slack-notification-secret-keyname
@@ -122,8 +99,6 @@ spec:
           - name: check-result
             image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
             env:
-              - name: "MESSAGE"
-                value: '$(params.message)'
               - name: "SECRET"
                 value: '$(params.slack-notification-secret)'
               - name: "KEYNAME"
@@ -131,12 +106,6 @@ spec:
             script: |
               #!/usr/bin/env sh
               set -eux
-
-              echo "$MESSAGE"
-              echo "$MESSAGE" | grep -q "default/myapp/slack-release-sample"
-              echo "$MESSAGE" | grep -q \
-                "https://my.website.ca/default/applications/myapp/releases/slack-release-sample"
-              echo "$MESSAGE" | grep -q "https://my.website.ca/managed-release-team/applications/myapp/pipelineruns"
 
               test "$SECRET" = "my-secret"
               test "$KEYNAME" = "my-keyname"

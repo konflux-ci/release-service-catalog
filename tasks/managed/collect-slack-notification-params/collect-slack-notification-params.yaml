@@ -8,12 +8,14 @@ metadata:
     tekton.dev/tags: release
 spec:
   description: |-
-    Tekton task that collects the Slack configuration from the release resources and builds a notification from the
-    Release resource. The data of the collectors, the Release, the ReleasePlan and the ReleasePlanAdmission are read
-    directly from the cluster and merged with the same precedence collect-data uses, so the task has no dependency
-    on the collect-data results and can run in a pipeline finally block. The application named in the message and
-    in its links is read from the Snapshot being released. A formatted message is emitted as a task result for
-    downstream tasks to use.
+    Tekton task that collects the name and key of the Slack webhook Secret for send-slack-notification.
+
+    The Release, ReleasePlan and ReleasePlanAdmission are read directly from the cluster and their data merged
+    with the precedence collect-data uses, so the task does not depend on the collect-data results and can run
+    as a root task that still reports failures in or before it.
+
+    Only the Secret name and key are collected; send-slack-notification builds the message itself. The task
+    never fails: on error the results are empty, which skips the sender through its when expression.
   params:
     - name: release
       type: string
@@ -24,49 +26,19 @@ spec:
     - name: releasePlanAdmission
       type: string
       description: Namespace/name of the ReleasePlanAdmission resource
-    - name: snapshot
-      type: string
-      description: Namespace/name of the Snapshot resource. Defaults to the Snapshot the Release refers to
-      default: ""
-    - name: hacUrl
-      type: string
-      description: Root URL of HAC UI (hybrid access console)
-      default: "https://console.redhat.com/preview/application-pipeline/workspaces"
-    - name: caTrustConfigMapName
-      type: string
-      description: The name of the ConfigMap to read CA bundle data from
-      default: trusted-ca
-    - name: caTrustConfigMapKey
-      type: string
-      description: The name of the key in the ConfigMap that contains the CA bundle data
-      default: ca-bundle.crt
   results:
-    - name: message
-      type: string
-      description: the formatted message to use in downstream tasks
     - name: slack-notification-secret
       type: string
       description: Name of secret which contains keyname=webhookURLs
     - name: slack-notification-secret-keyname
       type: string
       description: Name of key within secret which contains webhook URL
-  volumes:
-    - name: trusted-ca
-      configMap:
-        name: $(params.caTrustConfigMapName)
-        items:
-          - key: $(params.caTrustConfigMapKey)
-            path: ca-bundle.crt
-        optional: true
   stepTemplate:
-    volumeMounts:
-      - name: trusted-ca
-        mountPath: /mnt/trusted-ca
-        readOnly: true
     securityContext:
       runAsUser: 1001
   steps:
-    - name: create-message
+    - name: collect-params
+      # PENDING UTILS BUMP: this digest predates the resource-reference contract below.
       image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
       computeResources:
         limits:
@@ -81,12 +53,6 @@ spec:
           value: $(params.releasePlan)
         - name: RELEASE_PLAN_ADMISSION
           value: $(params.releasePlanAdmission)
-        - name: SNAPSHOT
-          value: $(params.snapshot)
-        - name: HAC_URL
-          value: $(params.hacUrl)
-        - name: RESULT_MESSAGE
-          value: $(results.message.path)
         - name: RESULT_SLACK_NOTIFICATION_SECRET
           value: $(results.slack-notification-secret.path)
         - name: RESULT_SLACK_NOTIFICATION_SECRET_KEYNAME

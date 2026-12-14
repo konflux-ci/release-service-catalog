@@ -5,66 +5,50 @@ metadata:
   name: test-send-slack-notification
 spec:
   description: |
-    Run send-slack-notification against an in-process mock webhook server
-    (via mocks.yaml) and check it completes successfully.
-  params:
-    - name: ociStorage
-      description: The OCI repository where the Trusted Artifacts are stored.
-      type: string
-    - name: ociArtifactExpiresAfter
-      description: Expiration date for the trusted artifacts created in the
-        OCI repository. An empty string means the artifacts do not expire.
-      type: string
-      default: "1d"
-    - name: orasOptions
-      description: oras options to pass to Trusted Artifacts calls
-      type: string
-      default: "--insecure"
-    - name: trustedArtifactsDebug
-      description: Flag to enable debug logging in trusted artifacts. Set to a non-empty string to enable.
-      type: string
-      default: ""
-    - name: dataDir
-      description: The location where data will be stored
-      type: string
+    Run send-slack-notification against an in-process mock webhook server (via mocks.yaml). The task reads the
+    Release and the ReleasePlan itself, so this also covers naming the application and linking to the managed
+    PipelineRun by its bare name under the namespace scoped Konflux UI routes.
   tasks:
     - name: setup
       taskSpec:
-        results:
-          - name: sourceDataArtifact
-            type: string
-        volumes:
-          - name: workdir
-            emptyDir: {}
-        stepTemplate:
-          volumeMounts:
-            - mountPath: /var/workdir
-              name: workdir
-          env:
-            - name: IMAGE_EXPIRES_AFTER
-              value: $(params.ociArtifactExpiresAfter)
-            - name: "ORAS_OPTIONS"
-              value: "$(params.orasOptions)"
-            - name: "DEBUG"
-              value: "$(params.trustedArtifactsDebug)"
         steps:
-          - name: setup-values
+          - name: create-crs
             image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
             script: |
-              #!/usr/bin/env sh
+              #!/usr/bin/env bash
               set -eux
 
-              mkdir -p "$(params.dataDir)/$(context.pipelineRun.uid)"
-          - name: create-trusted-artifact
-            ref:
-              name: create-trusted-artifact
-            params:
-              - name: ociStorage
-                value: $(params.ociStorage)
-              - name: workDir
-                value: $(params.dataDir)
-              - name: sourceDataArtifact
-                value: $(results.sourceDataArtifact.path)
+              cat > release.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: Release
+              metadata:
+                name: slack-send-release-sample
+                namespace: default
+              spec:
+                snapshot: slack-send-snapshot-sample
+                releasePlan: slack-send-releaseplan-sample
+              EOF
+              kubectl apply -f release.yaml
+
+              # The Release stores the managed PipelineRun as a namespaced name.
+              status='
+                {"target":"managed-release-team-tenant",
+                "managedProcessing":{"pipelineRun":"managed-release-team-tenant/release-pipelinerun-q5phc"}}
+              '
+              kubectl patch Release slack-send-release-sample --type=merge --subresource status --patch \
+                "status: $status"
+
+              cat > releaseplan.yaml << EOF
+              apiVersion: appstudio.redhat.com/v1alpha1
+              kind: ReleasePlan
+              metadata:
+                name: slack-send-releaseplan-sample
+                namespace: default
+              spec:
+                application: myapp
+                target: managed-release-team-tenant
+              EOF
+              kubectl apply -f releaseplan.yaml
     - name: run-task
       taskRef:
         name: send-slack-notification
@@ -73,23 +57,13 @@ spec:
           value: "my-secret"
         - name: secretKeyName
           value: "my-team"
-        - name: message
-          value: "{ @@CIRCLE_TYPE@@ @@STATUS_TEXT@@ }"
+        - name: release
+          value: default/slack-send-release-sample
+        - name: releasePlan
+          value: default/slack-send-releaseplan-sample
+        - name: konfluxUiUrl
+          value: "https://my.website.ca/ns"
         - name: tasksStatus
-          value: "Succeeded"
-        - name: ociStorage
-          value: $(params.ociStorage)
-        - name: orasOptions
-          value: $(params.orasOptions)
-        - name: sourceDataArtifact
-          value: "$(tasks.setup.results.sourceDataArtifact)=$(params.dataDir)"
-        - name: dataDir
-          value: $(params.dataDir)
-        - name: trustedArtifactsDebug
-          value: $(params.trustedArtifactsDebug)
-        - name: taskGitUrl
-          value: "http://localhost"
-        - name: taskGitRevision
-          value: "main"
+          value: "Failed"
       runAfter:
         - setup

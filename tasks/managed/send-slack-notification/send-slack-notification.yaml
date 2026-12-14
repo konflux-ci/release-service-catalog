@@ -8,13 +8,19 @@ metadata:
   name: send-slack-notification
 spec:
   description: |-
-    Sends message to Slack using postMessage API
+    Sends a message to Slack through an incoming webhook. The task reads nothing from the data directory and takes
+    part in no trusted artifact handoff, so it can run on its own in a pipeline finally block.
+
+    The task builds the message from release and releasePlan, read directly from the cluster, so the links come
+    from a finished Release status. secretName cannot be discovered that way: a pod mounts its Secret volume by
+    a name that must exist before the task starts, so it arrives as a parameter.
+
+    The task never fails. It runs after a release has already failed, so raising here would replace the real
+    failure with a notification failure; a missing Secret or an unreadable Release is logged and skipped.
   params:
-    - name: message
-      description: Message to be sent
-      type: string
     - name: tasksStatus
-      description: status of tasks execution
+      description: |
+        Aggregate status of the pipeline's tasks, shown in the message. Only available in a finally task
       type: string
     - name: secretName
       description: |
@@ -24,37 +30,21 @@ spec:
       description: |
         Name of key within secret which contains webhook URL
       type: string
-    - name: ociStorage
-      description: The OCI repository where the Trusted Artifacts are stored
+    - name: release
+      description: |
+        Namespace/name of the Release resource the message describes
       type: string
-      default: "empty"
-    - name: sourceDataArtifact
-      type: string
-      description: Location of trusted artifacts to be used to populate data directory
-      default: ""
-    - name: ociArtifactExpiresAfter
-      description: Expiration date for the trusted artifacts created in the
-        OCI repository. An empty string means the artifacts do not expire
-      type: string
-      default: "1d"
-    - name: trustedArtifactsDebug
-      description: Flag to enable debug logging in trusted artifacts. Set to a non-empty string to enable
+    - name: releasePlan
+      description: |
+        Namespace/name of the ReleasePlan, naming the application shown in the message and in its release link
       type: string
       default: ""
-    - name: orasOptions
-      description: oras options to pass to Trusted Artifacts calls
+    - name: konfluxUiUrl
+      description: |
+        Root URL the Konflux UI serves namespaces under, so it ends in /ns. Empty by default, which builds no
+        links: the root is per cluster, and a wrong link in a failure alert is worse than no link
       type: string
       default: ""
-    - name: dataDir
-      description: The location where data will be stored
-      type: string
-      default: /var/workdir/release
-    - name: taskGitUrl
-      type: string
-      description: The url to the git repo where the release-service-catalog tasks and stepactions to be used are stored
-    - name: taskGitRevision
-      type: string
-      description: The revision in the taskGitUrl repo to be used
     - name: caTrustConfigMapName
       type: string
       description: The name of the ConfigMap to read CA bundle data from
@@ -63,17 +53,11 @@ spec:
       type: string
       description: The name of the key in the ConfigMap that contains the CA bundle data
       default: ca-bundle.crt
-  results:
-    - name: sourceDataArtifact
-      type: string
-      description: Produced trusted data artifact
   volumes:
     - name: slack-token
       secret:
         secretName: $(params.secretName)
         optional: true
-    - name: workdir
-      emptyDir: {}
     - name: trusted-ca
       configMap:
         name: $(params.caTrustConfigMapName)
@@ -85,41 +69,12 @@ spec:
     securityContext:
       runAsUser: 1001
     volumeMounts:
-      - mountPath: /var/workdir
-        name: workdir
       - name: trusted-ca
         mountPath: /mnt/trusted-ca
         readOnly: true
-    env:
-      - name: IMAGE_EXPIRES_AFTER
-        value: $(params.ociArtifactExpiresAfter)
-      - name: "ORAS_OPTIONS"
-        value: "$(params.orasOptions)"
-      - name: "DEBUG"
-        value: "$(params.trustedArtifactsDebug)"
   steps:
-    - name: use-trusted-artifact
-      computeResources:
-        limits:
-          memory: 32Mi
-        requests:
-          memory: 32Mi
-          cpu: 20m
-      ref:
-        resolver: "git"
-        params:
-          - name: url
-            value: $(params.taskGitUrl)
-          - name: revision
-            value: $(params.taskGitRevision)
-          - name: pathInRepo
-            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
-      params:
-        - name: workDir
-          value: $(params.dataDir)
-        - name: sourceDataArtifact
-          value: $(params.sourceDataArtifact)
     - name: send-message
+      # PENDING UTILS BUMP: this digest predates the in-task message build.
       image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
       computeResources:
         limits:
@@ -132,38 +87,20 @@ spec:
           mountPath: "/etc/secrets"
           readOnly: true
       env:
-        - name: MESSAGE
-          value: $(params.message)
         - name: KEYNAME
           value: $(params.secretKeyName)
         - name: TASKSSTATUS
           value: $(params.tasksStatus)
         - name: SECRET_MOUNT
           value: /etc/secrets
+        - name: RELEASE
+          value: $(params.release)
+        - name: RELEASE_PLAN
+          value: $(params.releasePlan)
+        - name: KONFLUX_UI_URL
+          value: $(params.konfluxUiUrl)
       command: ["python3"]
       args:
+        - -u
         - -m
         - release_service_utils.tasks.managed.send_slack_notification
-    - name: create-trusted-artifact
-      computeResources:
-        limits:
-          memory: 128Mi
-        requests:
-          memory: 128Mi
-          cpu: 250m
-      ref:
-        resolver: "git"
-        params:
-          - name: url
-            value: "$(params.taskGitUrl)"
-          - name: revision
-            value: "$(params.taskGitRevision)"
-          - name: pathInRepo
-            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
-      params:
-        - name: ociStorage
-          value: $(params.ociStorage)
-        - name: workDir
-          value: $(params.dataDir)
-        - name: sourceDataArtifact
-          value: $(results.sourceDataArtifact.path)

@@ -48,6 +48,12 @@ spec:
       type: string
       description: The name of the AWS KMS signing secret used to sign the Python wheels
       default: konflux-cosign-signing-stage
+    - name: konfluxUiUrl
+      type: string
+      description: |
+        Root URL the Konflux UI serves namespaces under, used to link the failure notification to the Release and
+        to the logs of its managed PipelineRun. Empty disables the links
+      default: https://konflux-ui.apps.stone-prod-p02.hjvn.p1.openshiftapps.com/ns
     - name: ociStorage
       type: string
       description: The OCI repository where the Trusted Artifacts are stored
@@ -383,9 +389,9 @@ spec:
         - rh-sign-python-wheels
         - collect-task-params
 
-    # Deliberately a root task with no runAfter and no task result references: Tekton forbids a finally task from
-    # consuming another finally task's results, so the collection has to happen under tasks. Keeping it free of
-    # dependencies means it still runs (and publishes its results to the finally sender) when the pipeline fails.
+    # A root task on purpose: no runAfter and no result references, so it runs even when the pipeline fails in
+    # or before collect-data. It cannot live in finally, because the sender mounts the Secret it names as a
+    # volume and Tekton forbids a finally task from consuming another finally task's results.
     - name: collect-slack-notification-params
       taskRef:
         resolver: git
@@ -403,8 +409,6 @@ spec:
           value: $(params.releasePlan)
         - name: releasePlanAdmission
           value: $(params.releasePlanAdmission)
-        - name: snapshot
-          value: $(params.snapshot)
 
   finally:
     - name: send-slack-notification
@@ -425,8 +429,12 @@ spec:
           operator: in
           values: ["Failed"]
       params:
-        - name: message
-          value: $(tasks.collect-slack-notification-params.results.message)
+        - name: release
+          value: $(params.release)
+        - name: releasePlan
+          value: $(params.releasePlan)
+        - name: konfluxUiUrl
+          value: $(params.konfluxUiUrl)
         - name: secretName
           value: $(tasks.collect-slack-notification-params.results.slack-notification-secret)
         - name: secretKeyName
@@ -434,14 +442,6 @@ spec:
         - name: tasksStatus
           # This aggregate status is available only in finally tasks.
           value: "$(tasks.status)"
-        - name: ociStorage
-          value: $(params.ociStorage)
-        - name: dataDir
-          value: $(params.dataDir)
-        - name: taskGitUrl
-          value: $(params.taskGitUrl)
-        - name: taskGitRevision
-          value: $(params.taskGitRevision)
     - name: cleanup-internal-requests
       taskRef:
         resolver: git
