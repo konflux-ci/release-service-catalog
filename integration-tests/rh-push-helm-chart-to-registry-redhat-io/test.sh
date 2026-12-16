@@ -13,7 +13,7 @@ wait_for_components_initialization() {
     local push_secret="${image_repository_name}-image-push"
     echo "Waiting for ImageRepository ${image_repository_name} and push credentials on ${build_sa}..."
     local ir_attempts=0
-    local ir_max=30
+    local ir_max=60
     while [ "${ir_attempts}" -lt "${ir_max}" ]; do
         local ir_state
         ir_state=$(kubectl get imagerepository/"${image_repository_name}" \
