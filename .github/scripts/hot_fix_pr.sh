@@ -254,7 +254,7 @@ apply_to_branch() {
         echo "Commit applies cleanly to $target_branch"
         
         # Update commit message
-        git commit --amend -m "$PR_TITLE" -m "Hot fix of PR #${PR_NUMBER} to $target_branch"
+        git commit --amend --signoff -m "$PR_TITLE" -m "Hot fix of PR #${PR_NUMBER} to $target_branch"
         
         if [ "${DRY_RUN}" != "true" ]; then
             # Push the branch
