@@ -36,6 +36,7 @@ spec:
         - "rh-push-to-registry-redhat-io"
         - "rhtap-service-push"
         - "rh-advisories-large-snapshot"
+        - "push-disk-images-to-marketplaces"
       description: Integration test suites to run, one dedicated task per test case
   tasks:
     - name: get-snapshot-data
@@ -482,6 +483,13 @@ spec:
                 # Some suites create multiple manual ReleasePlans instead of defining this variable.
                 unset release_plan_name
                 unset PTSV_FBC_SCENARIO_GROUP
+                # Do not let a previous suite's CREATE_GITHUB_REPOSITORIES=false
+                # suppress cleanup for a suite that creates repositories.
+                unset CREATE_GITHUB_REPOSITORIES
+                # This loop cleans every suite in one shell. Drop the previous
+                # suite's component list so a suite that does not set
+                # PTSV_COMPONENTS falls back to component.
+                unset PTSV_COMPONENTS
                 # fbc-release groups: map "fbc-release-<group>" to the fbc-release
                 # suite dir, set the group, and recompute the same per-group uuid as
                 # run-test so the right resources are reconstructed for deletion.
@@ -509,17 +517,23 @@ spec:
                 # and fbc groups (happy/optin/multi-staged/...) are fully cleaned
                 # up, not just the first component. Deduplicate, since some
                 # components share a repo (e.g. multi_*_component_2 reuses _1's).
-                _deleted_repos=" "
-                for _c in ${PTSV_COMPONENTS:-component}; do
-                  _rv="${_c}_repo_name"
-                  _repo="${!_rv:-}"
-                  if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
-                    echo "Deleting GH repository ${_repo} ..."
-                    "/home/e2e/tests/scripts/delete-repository.sh" "${_repo}" \
-                      || echo "Warning: Failed to delete repository ${_repo} for ${testcase}"
-                    _deleted_repos="${_deleted_repos}${_repo} "
-                  fi
-                done
+                # Check the flag here. The helper lives in the test image, which
+                # can be older than this pipeline. An unset flag still deletes.
+                if [ "${CREATE_GITHUB_REPOSITORIES:-true}" = "true" ]; then
+                  _deleted_repos=" "
+                  for _c in ${PTSV_COMPONENTS:-component}; do
+                    _rv="${_c}_repo_name"
+                    _repo="${!_rv:-}"
+                    if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
+                      echo "Deleting GH repository ${_repo} ..."
+                      "/home/e2e/tests/scripts/delete-repository.sh" "${_repo}" \
+                        || echo "Warning: Failed to delete repository ${_repo} for ${testcase}"
+                      _deleted_repos="${_deleted_repos}${_repo} "
+                    fi
+                  done
+                else
+                  echo "Skipping GitHub repository cleanup for ${testcase}; it did not create one"
+                fi
 
                 tmpDir="$(mktemp -d)"
                 # we need to rebuild the resources (without applying them)
