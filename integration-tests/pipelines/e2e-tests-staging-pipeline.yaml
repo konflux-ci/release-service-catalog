@@ -347,6 +347,8 @@ spec:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
             script: |
+              #!/usr/bin/env bash
+              set -eo pipefail
               #
               # Why are we doing this?
               # - When pushing new changes to a PR, the integration-service
@@ -387,8 +389,9 @@ spec:
               # shellcheck source=/dev/null
               . "/home/e2e/tests/lib/test-functions.sh"
 
-              # delete GH repo
-              "/home/e2e/tests/scripts/delete-repository.sh" "${component_repo_name:?}"
+              # Best-effort: the suite EXIT trap may already have deleted the repo.
+              "/home/e2e/tests/scripts/delete-repository.sh" "${component_repo_name:?}" \
+                || echo "Warning: Failed to delete GitHub repository ${component_repo_name}"
 
               # prepare what's needed to delete k8s resources
               VAULT_PASSWORD_FILE=$(mktemp)
@@ -402,27 +405,42 @@ spec:
               decrypt_secrets "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)"
 
               tmpDir=$(mktemp -d)
-              # we need to rebuild the resources (without applying them)
-              # so that we can use their names to delete them
-              #
+              # Resolve external resource symlinks before kustomize (same as suite
+              # setup). Suites that share manifests via symlink (e.g.
+              # rh-direct-sign-image-batch-concurrency) otherwise fail this
+              # cancellation cleanup because kustomize refuses out-of-root links.
+              suite_dir="/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)"
+              resolve_symlinks_for_kustomize "${suite_dir}/resources/tenant" "${tmpDir}/tenant"
+              resolve_symlinks_for_kustomize "${suite_dir}/resources/managed" "${tmpDir}/managed"
+
+              # Rebuild resources for deletion. With pipefail, a failed
+              # kustomize build surfaces instead of writing an empty file.
               echo "Building tenant resources to prepare for deletion..."
-              kustomize build "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)/resources/tenant" \
+              kustomize build "${tmpDir}/tenant" \
                 | envsubst > "$tmpDir/tenant-resources.yaml"
 
               echo "Building managed resources to prepare for deletion..."
-              kustomize build "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)/resources/managed" \
+              kustomize build "${tmpDir}/managed" \
                 | envsubst > "$tmpDir/managed-resources.yaml"
 
-              # actually delete the k8s resources and ignore failures since
-              # they might be already deleted from the cleanup trap
-              #
+              # Rendered-manifest deletes: --ignore-not-found covers resources
+              # already removed by the suite EXIT trap. Real API errors are
+              # recorded so remaining cleanup still runs, then the step exits
+              # nonzero at the end.
+              cleanup_failed=0
               echo "Deleting resources..."
               # shellcheck disable=SC2154 # tenant_namespace and managed_namespace come from test.env
-              kubectl delete -f "$tmpDir/tenant-resources.yaml" -n "${tenant_namespace}" \
-                --ignore-not-found
+              if ! kubectl delete -f "$tmpDir/tenant-resources.yaml" -n "${tenant_namespace}" \
+                  --ignore-not-found; then
+                echo "Warning: Failed to delete some tenant resources"
+                cleanup_failed=1
+              fi
               # shellcheck disable=SC2154
-              kubectl delete -f "$tmpDir/managed-resources.yaml" -n "${managed_namespace}" \
-                --ignore-not-found
+              if ! kubectl delete -f "$tmpDir/managed-resources.yaml" -n "${managed_namespace}" \
+                  --ignore-not-found; then
+                echo "Warning: Failed to delete some managed resources"
+                cleanup_failed=1
+              fi
 
               # Delete Release CRs created by this test run using uuid label
               if [ -n "$uuid" ] && [ -n "$tenant_namespace" ]; then
@@ -430,4 +448,42 @@ spec:
                 kubectl delete release -n "${tenant_namespace}" \
                   -l test-run-uuid="${uuid}" \
                   --ignore-not-found || echo "Warning: Failed to delete some Release CRs"
+              fi
+
+              # ImageRepository objects created by the image controller may have
+              # no ownerReferences, so deleting the Components above does not
+              # cascade-delete them. Remove them per PTSV component (same as
+              # suite cleanup / fbc staging cancellation fallback).
+              if [ -n "$tenant_namespace" ]; then
+                for _c in ${PTSV_COMPONENTS:-component}; do
+                  _nv="${_c}_name"
+                  _comp="${!_nv}"
+                  if [ -n "${_comp}" ]; then
+                    echo "Deleting ImageRepository for component ${_comp}..."
+                    kubectl delete imagerepository -n "${tenant_namespace}" \
+                      -l "appstudio.redhat.com/component=${_comp}" \
+                      --ignore-not-found || echo "Warning: Failed to delete ImageRepository for ${_comp}"
+                  fi
+                done
+              fi
+
+              # Remove PaC webhook secret entries so a cancelled run after the
+              # component build does not leave keys that accumulate toward the
+              # etcd size limit (same as suite cleanup_resources).
+              if [ -n "$tenant_namespace" ]; then
+                for _c in ${PTSV_COMPONENTS:-component}; do
+                  _gv="${_c}_git_url"
+                  _git_url="${!_gv}"
+                  if [ -n "${_git_url}" ]; then
+                    echo "Removing webhook secret entry for ${_git_url}..."
+                    "/home/e2e/tests/scripts/remove-webhook-secret-entry.sh" \
+                      "${tenant_namespace}" "${_git_url}" \
+                      || echo "Warning: Failed to remove webhook secret entry for ${_git_url}"
+                  fi
+                done
+              fi
+
+              if [ "${cleanup_failed}" -ne 0 ]; then
+                echo "ERROR: one or more rendered-manifest deletes failed; see warnings above"
+                exit 1
               fi
