@@ -1,0 +1,442 @@
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: sign-ocp-release
+  annotations:
+    tekton.dev/pipelines.minVersion: 0.62.0
+    tekton.dev/tags: release
+spec:
+  description: |-
+    Investigate OCP payload and checksum GPG signing through Konflux using a test key.
+
+    The input Trusted Artifact must contain `release-infos.json` (the promote
+    release_infos object), `message-digests.json` (the exact message_digests array),
+    and the referenced files under `to_mirror/openshift-v4/`. An empty checksum
+    array implements skip-mirror-binaries. Only the multiarch master checksum is
+    signed when it is the only multiarch path in that array; subarchitecture
+    checksums are covered transitively, as in promote.
+
+    The managed ReleasePlanAdmission must set `data.sign.configMapName` and
+    `data.ocpSigning.clientType` (`ocp` or `ocp-dev-preview`) for checksum path
+    validation. This prototype accepts only the redhate2etesting key; every other
+    key configuration is rejected, including production, beta, and multi-key configs.
+    The request supplies a digest-pinned `data.ocpSigning.inputArtifact` and may
+    set the JSON boolean `data.ocpSigning.dryRun`. Dry runs return only a plan.
+    The human requester is taken from Release.status.attribution.author.
+
+    Top-level payload repositories and digests must belong to the policy-verified
+    Snapshot. Child digests are checked against the actual registry index and
+    non-Linux entries are rejected. Conflicting identities for the same digest
+    fail rather than overwriting a signature-1 output.
+
+    Returns a Trusted Artifact containing `json_digests/sha256=.../signature-1`,
+    `message_digests/<original-checksum-path>.gpg`, and `signing-plan.json`.
+    No input signatures are reused. Missing, duplicate, unexpected-key, empty,
+    or unparseable signing results fail the task. The internal signing service
+    performs cryptographic verification before returning its results.
+
+    Both batches require gpgsign, supported by Konflux's existing generic-signing
+    direct signing pipeline. Each result contains the original data and its
+    signature, preserving the payload claim and exact checksum text.
+
+    This task does not build payloads, extract clients, generate checksums,
+    cosign images, or publish files to mirror.openshift.com or Google Storage.
+    The caller retains those responsibilities and must preserve the association
+    between the supplied checksum bytes and the payload that produced them.
+
+    The utils companion change must be built and its image digest pinned here
+    before this task can be deployed; the initial draft uses the catalog's
+    current utils image as an explicit integration dependency
+  params:
+    - name: dataPath
+      type: string
+      description: Relative path to merged release data
+    - name: releasePath
+      type: string
+      description: Relative path to the collected Release
+    - name: releasePlanAdmissionPath
+      type: string
+      description: Relative path to the collected ReleasePlanAdmission
+    - name: snapshotPath
+      type: string
+      description: Relative path to the policy-verified Snapshot spec
+    - name: sourceDataArtifact
+      type: string
+      description: Trusted Artifact containing collected release resources
+    - name: pipelineRunUid
+      type: string
+      description: PipelineRun UID used to label signing requests
+    - name: ociStorage
+      type: string
+      description: OCI repository used for Trusted Artifacts
+      default: quay.io/konflux-ci/release-service-trusted-artifacts
+    - name: orasOptions
+      type: string
+      description: Options passed to Trusted Artifact operations
+      default: ''
+    - name: trustedArtifactsDebug
+      type: string
+      description: Non-empty value enables Trusted Artifact debug logging
+      default: ''
+    - name: dataDir
+      type: string
+      description: Directory used to restore collected release resources
+      default: /var/workdir/release
+    - name: taskGitUrl
+      type: string
+      description: Git repository containing catalog tasks and stepactions
+      default: https://github.com/konflux-ci/release-service-catalog.git
+    - name: taskGitRevision
+      type: string
+      description: Catalog Git revision
+    - name: ociArtifactExpiresAfter
+      type: string
+      description: Expiration of intermediate Trusted Artifacts
+      default: 1d
+    - name: signingRepo
+      type: string
+      description: Repository containing the internal generic-signing pipeline
+      default: https://gitlab.cee.redhat.com/signing/signing.git
+    - name: signingRevision
+      type: string
+      description: Pinned revision of the internal signing tasks
+      default: 9b0756bc38bc547dbf575a5db1b8c001cda62c67
+    - name: caTrustConfigMapName
+      type: string
+      description: ConfigMap containing the trusted CA bundle
+      default: trusted-ca
+    - name: caTrustConfigMapKey
+      type: string
+      description: Key containing the trusted CA bundle
+      default: ca-bundle.crt
+  results:
+    - name: sourceDataArtifact
+      type: string
+      description: Trusted Artifact containing signatures or a dry-run plan
+  volumes:
+    - name: workdir
+      emptyDir: {}
+    - name: trusted-ca
+      configMap:
+        name: $(params.caTrustConfigMapName)
+        items:
+          - key: $(params.caTrustConfigMapKey)
+            path: ca-bundle.crt
+        optional: true
+  stepTemplate:
+    securityContext:
+      runAsUser: 1001
+    volumeMounts:
+      - name: workdir
+        mountPath: /var/workdir
+      - name: trusted-ca
+        mountPath: /mnt/trusted-ca
+        readOnly: true
+    env:
+      - name: HOME
+        value: /tekton/home
+      - name: IMAGE_EXPIRES_AFTER
+        value: $(params.ociArtifactExpiresAfter)
+      - name: ORAS_OPTIONS
+        value: $(params.orasOptions)
+      - name: DEBUG
+        value: $(params.trustedArtifactsDebug)
+      - name: SIGNING_WORK_DIR
+        value: /var/workdir/ocp-signing
+      - name: INPUT_DIR
+        value: /var/workdir/ocp-input
+      - name: OUTPUT_DIR
+        value: /var/workdir/ocp-signatures
+      - name: DATA_DIR
+        value: $(params.dataDir)
+  steps:
+    - name: restore-collected-data
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: $(params.dataDir)
+        - name: sourceDataArtifact
+          value: $(params.sourceDataArtifact)
+        - name: orasOptions
+          value: $(params.orasOptions)
+    - name: configure
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+      computeResources:
+        limits:
+          memory: 512Mi
+        requests:
+          memory: 512Mi
+          cpu: 250m
+      command:
+        - python3
+        - -m
+        - release_service_utils.tasks.managed.sign_ocp_release
+      args:
+        - configure
+      env:
+        - name: DATA_PATH
+          value: $(params.dataPath)
+        - name: ADMISSION_PATH
+          value: $(params.releasePlanAdmissionPath)
+        - name: RELEASE_PATH
+          value: $(params.releasePath)
+        - name: INPUT_ARTIFACT_RESULT
+          value: $(step.results.input-artifact.path)
+      results:
+        - name: input-artifact
+          type: string
+    - name: restore-signing-input
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/ocp-input
+        - name: sourceDataArtifact
+          value: $(steps.configure.results.input-artifact)
+        - name: orasOptions
+          value: $(params.orasOptions)
+    - name: prepare-inputs
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+      computeResources:
+        limits:
+          memory: 512Mi
+        requests:
+          memory: 512Mi
+          cpu: 250m
+      command:
+        - python3
+        - -m
+        - release_service_utils.tasks.managed.sign_ocp_release
+      args:
+        - prepare
+      env:
+        - name: SNAPSHOT_PATH
+          value: $(params.snapshotPath)
+        - name: HAS_CHECKSUMS_RESULT
+          value: $(step.results.has-checksums.path)
+        - name: SIGN_RESULT
+          value: $(step.results.sign.path)
+      results:
+        - name: has-checksums
+          type: string
+        - name: sign
+          type: string
+    - name: create-payloads-input
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+      params:
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: workDir
+          value: /var/workdir/ocp-signing/payloads
+        - name: sourceDataArtifact
+          value: /var/workdir/ocp-signing/payloads-input.txt
+        - name: orasOptions
+          value: $(params.orasOptions)
+      when: &id002
+        - &id001
+          input: $(steps.prepare-inputs.results.sign)
+          operator: in
+          values:
+            - 'true'
+    - name: create-checksums-input
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+      params:
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: workDir
+          value: /var/workdir/ocp-signing/checksums
+        - name: sourceDataArtifact
+          value: /var/workdir/ocp-signing/checksums-input.txt
+        - name: orasOptions
+          value: $(params.orasOptions)
+      when: &id003
+        - *id001
+        - input: $(steps.prepare-inputs.results.has-checksums)
+          operator: in
+          values:
+            - 'true'
+    - name: submit-signing-requests
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+      computeResources:
+        limits:
+          memory: 512Mi
+        requests:
+          memory: 512Mi
+          cpu: 250m
+      command:
+        - python3
+        - -m
+        - release_service_utils.tasks.managed.sign_ocp_release
+      args:
+        - submit
+      env:
+        - name: SIGNING_REPO
+          value: $(params.signingRepo)
+        - name: SIGNING_REVISION
+          value: $(params.signingRevision)
+        - name: OCI_STORAGE
+          value: $(params.ociStorage)
+        - name: TASK_GIT_URL
+          value: $(params.taskGitUrl)
+        - name: TASK_GIT_REVISION
+          value: $(params.taskGitRevision)
+        - name: TASKRUN_UID
+          value: $(context.taskRun.uid)
+        - name: PIPELINERUN_UID
+          value: $(params.pipelineRunUid)
+        - name: CA_TRUST_CONFIG_MAP_NAME
+          value: $(params.caTrustConfigMapName)
+        - name: CA_TRUST_CONFIG_MAP_KEY
+          value: $(params.caTrustConfigMapKey)
+        - name: PAYLOADS_RESULT
+          value: $(step.results.payloads.path)
+        - name: CHECKSUMS_RESULT
+          value: $(step.results.checksums.path)
+      results:
+        - name: payloads
+          type: string
+        - name: checksums
+          type: string
+    - name: restore-payloads-signatures
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/ocp-signing/payloads-signed
+        - name: sourceDataArtifact
+          value: $(steps.submit-signing-requests.results.payloads)
+        - name: orasOptions
+          value: $(params.orasOptions)
+      when: *id002
+    - name: restore-checksums-signatures
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/ocp-signing/checksums-signed
+        - name: sourceDataArtifact
+          value: $(steps.submit-signing-requests.results.checksums)
+        - name: orasOptions
+          value: $(params.orasOptions)
+      when: *id003
+    - name: collect-signatures
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+      computeResources:
+        limits:
+          memory: 512Mi
+        requests:
+          memory: 512Mi
+          cpu: 250m
+      command:
+        - python3
+        - -m
+        - release_service_utils.tasks.managed.sign_ocp_release
+      args:
+        - finalize
+    - name: create-output-artifact
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 100m
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+      params:
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: workDir
+          value: /var/workdir/ocp-signatures
+        - name: sourceDataArtifact
+          value: $(results.sourceDataArtifact.path)
+        - name: orasOptions
+          value: $(params.orasOptions)
