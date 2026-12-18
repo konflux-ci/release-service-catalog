@@ -231,6 +231,14 @@ verify_release_contents() {
     fi
     echo "✅ First release advisory URL: ${first_advisory_url}"
 
+    local first_advisory_internal_url expected_advisory_url_prefix
+    first_advisory_internal_url=$(get_advisory_artifact_field_from_release "${first_release_name}" internal_url)
+    expected_advisory_url_prefix="https://gitlab.cee.redhat.com/rhtap-release/advisories-flat-e2e/-/raw/main"
+    if [[ ! "${first_advisory_internal_url}" =~ ^"${expected_advisory_url_prefix}/data/${tenant_namespace}/"[0-9]{4}/[0-9]+\.yaml$ ]]; then
+        log_error "First release: expected a flat advisory URL in the test repo, got '${first_advisory_internal_url}'"
+    fi
+    echo "✅ First release flat advisory URL: ${first_advisory_internal_url}"
+
     # Get snapshot name from first release to reuse in second release
     local snapshot_name
     snapshot_name=$(kubectl get release "${first_release_name}" -n "${tenant_namespace}" \
@@ -366,15 +374,15 @@ verify_release_contents() {
         fi
     fi
 
-    # Verify advisory_internal_url is also propagated to second release status
-    echo "Checking advisory_internal_url in second release status..."
+    # Verify the filter found the same flat advisory created by the first release.
+    echo "Checking the second release reused the same flat advisory..."
     local second_advisory_internal_url
     second_advisory_internal_url=$(get_advisory_artifact_field_from_release "${second_release_name}" internal_url)
-    if [ -z "${second_advisory_internal_url}" ]; then
-        echo "🔴 advisory_internal_url not found in second release status"
+    if [ "${second_advisory_internal_url}" != "${first_advisory_internal_url}" ]; then
+        echo "🔴 Second release: expected '${first_advisory_internal_url}', got '${second_advisory_internal_url}'"
         failures=$((failures+1))
     else
-        echo "✅ advisory_internal_url present in second release status: ${second_advisory_internal_url}"
+        echo "✅ Second release reused the flat advisory: ${second_advisory_internal_url}"
     fi
 
     # Note: the pipeline-level advisory_url result on the second release PipelineRun will be
