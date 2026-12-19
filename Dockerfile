@@ -1,4 +1,4 @@
-FROM quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+FROM quay.io/konflux-ci/release-service-utils@sha256:daf296a8dc365728d3a7956b0eadb9eabf542779c9d8fadb8a9280b912f5f543
 
 ARG TKN_VERSION=0.40.0
 ARG KUSTOMIZE_VERSION=5.6.0
