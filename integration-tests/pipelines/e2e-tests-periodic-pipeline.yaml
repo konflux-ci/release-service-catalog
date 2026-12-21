@@ -88,6 +88,10 @@ spec:
         results:
           - name: TEST_OUTPUT
             description: Test output
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: run-test
             image: $(params.STEP_IMAGE)
@@ -96,17 +100,16 @@ spec:
                 memory: 4Gi
               requests:
                 memory: 4Gi
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
               - name: VAULT_PASSWORD
                 valueFrom:
                   secretKeyRef:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: uuid
                 value: $(context.pipelineRun.uid)
               - name: TEST_CASE
@@ -195,18 +198,39 @@ spec:
               export RELEASE_CATALOG_GIT_URL
               export RELEASE_CATALOG_GIT_REVISION
 
-              suite_secret="${SUITE}-e2e-github-token"
+              # RELEASE-2841: prefer per-suite secret; fall back to default mounted creds.
+              # resolve-github-token.sh logs app vs static path; never logs the token.
               set +x
-              suite_token="$(kubectl get secret "${suite_secret}" \
-                  -o jsonpath='{.data.token}' 2>/dev/null | base64 -d || true)"
-              if [ -z "${suite_token}" ]; then
+              _github_token_file="$(mktemp)"
+              suite_secret="${SUITE}-e2e-github-token"
+              if kubectl get secret "${suite_secret}" >/dev/null 2>&1; then
+                if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                  --k8s-secret "${suite_secret}" \
+                  --output "${_github_token_file}"; then
+                  rm -f "${_github_token_file}"
+                  echo "🔴 error: failed to resolve GitHub credentials from ${suite_secret}" >&2
+                  exit 1
+                fi
+              else
                 suite_secret="$(params.GITHUB_TOKEN_SECRET_NAME)"
-                suite_token="${GITHUB_TOKEN}"
+                if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                  --creds-dir /etc/github-credentials \
+                  --output "${_github_token_file}"; then
+                  rm -f "${_github_token_file}"
+                  echo "🔴 error: failed to resolve GitHub credentials from ${suite_secret}" >&2
+                  exit 1
+                fi
               fi
-
-              echo "Running test case: ${TESTCASE} (suite: ${SUITE}, token: ${suite_secret})"
-              GITHUB_TOKEN="${suite_token}" "/home/e2e/tests/run-test.sh" "${SUITE}"
-              unset suite_token
+              GITHUB_TOKEN="$(cat "${_github_token_file}")"
+              rm -f "${_github_token_file}"
+              if [ -z "${GITHUB_TOKEN}" ]; then
+                echo "🔴 error: resolved GitHub token is empty" >&2
+                exit 1
+              fi
+              export GITHUB_TOKEN
+              echo "Running test case: ${TESTCASE} (suite: ${SUITE}, creds: ${suite_secret})"
+              "/home/e2e/tests/run-test.sh" "${SUITE}"
+              unset GITHUB_TOKEN
               set -x
       runAfter:
         - get-snapshot-data
@@ -432,15 +456,18 @@ spec:
           - name: VAULT_PASSWORD_SECRET_NAME
           - name: TEST_CASES
             type: array
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: cleanup-resources
             image: $(params.STEP_IMAGE)
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: uuid
                 value: $(context.pipelineRun.uid)
               - name: VAULT_PASSWORD
@@ -500,6 +527,33 @@ spec:
                   continue
                 fi
 
+                # RELEASE-2841: per-suite GitHub creds. Soft-fail resolve so one
+                # suite's bad App/PAT creds do not abort cleanup for later suites.
+                set +x
+                _github_token_file="$(mktemp)"
+                GITHUB_TOKEN=""
+                suite_secret="${suite_dir}-e2e-github-token"
+                if kubectl get secret "${suite_secret}" >/dev/null 2>&1; then
+                  if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                    --k8s-secret "${suite_secret}" \
+                    --output "${_github_token_file}"; then
+                    echo "Warning: could not resolve GitHub creds for ${testcase} (${suite_secret})"
+                  else
+                    GITHUB_TOKEN="$(cat "${_github_token_file}")"
+                  fi
+                else
+                  if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                    --creds-dir /etc/github-credentials \
+                    --output "${_github_token_file}"; then
+                    echo "Warning: could not resolve GitHub creds for ${testcase} (default secret)"
+                  else
+                    GITHUB_TOKEN="$(cat "${_github_token_file}")"
+                  fi
+                fi
+                rm -f "${_github_token_file}"
+                export GITHUB_TOKEN
+                set -x
+
                 # decrypt the secrets since they are part of the resources to be deleted
                 decrypt_secrets "/home/e2e/tests/${suite_dir}" \
                   || echo "Warning: Failed to decrypt secrets for ${testcase}"
@@ -510,16 +564,21 @@ spec:
                 # up, not just the first component. Deduplicate, since some
                 # components share a repo (e.g. multi_*_component_2 reuses _1's).
                 _deleted_repos=" "
-                for _c in ${PTSV_COMPONENTS:-component}; do
-                  _rv="${_c}_repo_name"
-                  _repo="${!_rv:-}"
-                  if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
-                    echo "Deleting GH repository ${_repo} ..."
-                    "/home/e2e/tests/scripts/delete-repository.sh" "${_repo}" \
-                      || echo "Warning: Failed to delete repository ${_repo} for ${testcase}"
-                    _deleted_repos="${_deleted_repos}${_repo} "
-                  fi
-                done
+                if [ -n "${GITHUB_TOKEN}" ]; then
+                  for _c in ${PTSV_COMPONENTS:-component}; do
+                    _rv="${_c}_repo_name"
+                    _repo="${!_rv:-}"
+                    if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
+                      echo "Deleting GH repository ${_repo} ..."
+                      "/home/e2e/tests/scripts/delete-repository.sh" "${_repo}" \
+                        || echo "Warning: Failed to delete repository ${_repo} for ${testcase}"
+                      _deleted_repos="${_deleted_repos}${_repo} "
+                    fi
+                  done
+                else
+                  echo "Warning: skipping GitHub repo deletion for ${testcase} (no credentials)"
+                fi
+                unset GITHUB_TOKEN
 
                 tmpDir="$(mktemp -d)"
                 # we need to rebuild the resources (without applying them)
