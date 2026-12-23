@@ -1065,17 +1065,22 @@ create_github_repositories() {
 # least-loaded IIB queues: each OCP_VER slot this run's enabled scenarios use gets
 # a different version, on its own queue where possible, weighted by how many IIB
 # requests the slot sends (one per scenario and component). Falls back to random
-# if the selection fails.
+# if the selection fails. The selection's InternalRequest is kept until
+# post_create_kubernetes_resources, so concurrent runs pick one after another.
 pre_create_kubernetes_resources() {
     local -a weights=(0 0 0 0 0 0)
     local scenario comp selected
+    # IIB requests per component, annotated on the Components in
+    # post_create_kubernetes_resources so other runs count them as pending.
+    declare -gA COMPONENT_IIB_REQUESTS=()
     for scenario in "${!GLOBAL_TEST_MATRIX[@]}"; do
         [ "${GLOBAL_TEST_MATRIX[$scenario]}" = "enabled" ] || continue
         for comp in ${SCENARIO_COMPONENTS[$scenario]:-}; do
             weights[${COMPONENT_OCP_SLOT[$comp]}]=$(( weights[${COMPONENT_OCP_SLOT[$comp]}] + 1 ))
+            COMPONENT_IIB_REQUESTS[$comp]=$(( ${COMPONENT_IIB_REQUESTS[$comp]:-0} + 1 ))
         done
     done
-    if ! selected=$("${SUITE_DIR}/../scripts/select-least-loaded-ocp-versions.sh" \
+    if ! selected=$(uuid="${uuid}" "${SUITE_DIR}/../scripts/select-least-loaded-ocp-versions.sh" \
         "$(IFS=,; echo "${weights[*]}")" "${OCP_VERSIONS[@]}"); then
         echo "⚠️  Could not select OCP versions by IIB load, keeping random: ${OCP_VER[*]}"
         return 0
@@ -1083,6 +1088,34 @@ pre_create_kubernetes_resources() {
     readarray -t OCP_VER <<< "${selected}"
     export_ocp_versions "${OCP_VER[@]}"
     echo "🔧 OCP versions selected: ${OCP_VER[*]} (IIB requests per slot: ${weights[*]})"
+}
+
+# Deletes this run's version-selection InternalRequest. Runs waiting in
+# select-least-loaded-ocp-versions.sh then pick, counting our Components.
+delete_selection_request() {
+    kubectl delete internalrequest -n "${managed_namespace}" \
+        -l "originating-tool=${originating_tool},test-run-uuid=${uuid}" --ignore-not-found >/dev/null \
+        || echo "⚠️  Could not delete the version-selection InternalRequest"
+}
+
+# Hook called by run-test.sh after create_kubernetes_resources: annotate each
+# Component with its IIB request count, then release the version selection so
+# waiting runs count our builds as pending.
+post_create_kubernetes_resources() {
+    local comp name_var
+    for comp in "${!COMPONENT_IIB_REQUESTS[@]}"; do
+        name_var="${comp}_name"
+        kubectl annotate component -n "${tenant_namespace}" "${!name_var}" --overwrite \
+            "${IIB_REQUESTS_ANNOTATION}=${COMPONENT_IIB_REQUESTS[$comp]}" >/dev/null \
+            || echo "⚠️  Could not annotate Component ${!name_var} with its IIB request count"
+    done
+    delete_selection_request
+}
+
+# Hook called on exit: release the version selection if the run failed between
+# pre_create_kubernetes_resources and post_create_kubernetes_resources.
+suite_exit_cleanup() {
+    delete_selection_request
 }
 
 # Hook called by create_kubernetes_resources (shared lib) after the tenant

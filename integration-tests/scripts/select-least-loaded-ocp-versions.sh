@@ -16,10 +16,17 @@
 #     - plus IIB_DEFAULT_QUEUE_PENALTY on IIB_DEFAULT_QUEUE, which also serves
 #       indexes we don't count.
 #
+#   Runs that start together would all see the same empty state, so selections
+#   take turns: after creating its InternalRequest, a run waits until the
+#   requests older fbc-release runs created are deleted. Each run deletes its
+#   request (labeled with its test-run-uuid) only after creating its Components,
+#   so the next run counts them as pending. Requests older than
+#   IIB_SELECTION_STALE_MINUTES are leftovers of crashed runs and are ignored.
+#
 #   The slots this run uses are filled busiest first, each with a different
 #   version on a different queue while queues last (so a multi-component pair
-#   never shares a version, and doesn't share a queue either), choosing at
-#   random among queues within 1 of the lightest so concurrent runs spread out.
+#   never shares a version, and doesn't share a queue either), always on the
+#   lightest queue, at random only among ties.
 #   Unused slots get the remaining versions. If the IIB loads can't be fetched,
 #   only the pending builds steer the pick.
 #
@@ -41,7 +48,14 @@
 #                                   pending builds are counted.
 #   IIB_PENDING_WINDOW_MINUTES    - Age up to which a Component counts as pending. Optional,
 #                                   defaults to 60.
+#   IIB_REQUESTS_ANNOTATION       - Component annotation holding its IIB request count (one
+#                                   per scenario using it). Optional; without it, or on a
+#                                   Component lacking it, a Component counts as 1.
 #   IIB_LOAD_TIMEOUT              - Seconds to wait for the InternalRequest. Optional, defaults to 300.
+#   uuid                          - Test run uuid, set as the request's test-run-uuid label. Optional.
+#   IIB_SELECTION_WAIT_TIMEOUT    - Seconds to wait for older runs' selections. Optional, defaults to 300.
+#   IIB_SELECTION_STALE_MINUTES   - Age after which an older run's request is ignored. Optional,
+#                                   defaults to 10.
 #
 # Dependencies:
 #   kubectl, jq
@@ -81,10 +95,15 @@ get_loads() {
     --arg revision "${RELEASE_CATALOG_GIT_REVISION}" \
     --arg fromIndexes "${from_indexes}" \
     --arg user "${IIB_BUILDS_USER}" \
+    --arg tool "${originating_tool:-}" \
+    --arg uuid "${uuid:-}" \
     '{
       apiVersion: "appstudio.redhat.com/v1alpha1",
       kind: "InternalRequest",
-      metadata: {generateName: "get-iib-builds-load-"},
+      metadata: {
+        generateName: "get-iib-builds-load-",
+        labels: ({"originating-tool": $tool, "test-run-uuid": $uuid} | with_entries(select(.value != "")))
+      },
       spec: {
         pipeline: {
           pipelineRef: {
@@ -102,8 +121,9 @@ get_loads() {
     }')
   request=$(kubectl create -n "${managed_namespace}" -f - -o jsonpath='{.metadata.name}' <<< "${payload}") || return 1
   echo "Internal request created: ${request}" >&2
-  # The results are read below, so the request isn't needed after this script.
-  trap 'kubectl delete internalrequest -n "${managed_namespace}" "${request}" --ignore-not-found >/dev/null 2>&1 || true' RETURN
+  # Not deleted here: the caller deletes it once its Components exist, which
+  # tells the runs waiting below that this run's builds are countable.
+  wait_for_older_selections "${request}"
 
   # While the pipeline runs, Succeeded is False with reason Running; the request
   # has completed once it's True, or False with any other reason.
@@ -135,17 +155,43 @@ get_loads() {
   return 1
 }
 
+# Waits until the get-iib-builds-load requests other fbc-release runs created
+# before *request* are deleted (ties broken by name), so get_pending sees those
+# runs' Components. Never fails: on errors or timeout it just stops waiting.
+wait_for_older_selections() {
+  local request="$1" older waited
+  [ -n "${originating_tool:-}" ] || return 0
+  for ((waited = 0; waited < ${IIB_SELECTION_WAIT_TIMEOUT:-300}; waited += 10)); do
+    older=$(kubectl get internalrequest -n "${managed_namespace}" -l "originating-tool=${originating_tool}" -o json \
+      | jq -r --arg me "${request}" --argjson stale "$(( ${IIB_SELECTION_STALE_MINUTES:-10} * 60 ))" '
+          (.items | map(select(.metadata.name == $me)) | first | .metadata.creationTimestamp) as $mine
+          | .items[]
+          | select(.metadata.name | startswith("get-iib-builds-load-"))
+          | select(now - (.metadata.creationTimestamp | fromdateiso8601) < $stale)
+          | select([.metadata.creationTimestamp, .metadata.name] < [$mine, $me])
+          | .metadata.name') || return 0
+    [ -n "${older}" ] || return 0
+    echo "Waiting for older fbc-release version selections: ${older//$'\n'/ }" >&2
+    sleep 10
+  done
+  echo "⚠️  Timed out waiting for older version selections, continuing" >&2
+}
+
 # Prints the OCP version of each Component other fbc-release runs created in the
-# pending window, one per line (one Component = one IIB request). Its builds may
+# pending window, once per IIB request it sends (IIB_REQUESTS_ANNOTATION, default
+# 1), one per line. Its builds may
 # already be in IIB near the end of the window; counting them twice for a while
 # only makes a busy queue look busier.
 get_pending() {
   [ -n "${tenant_namespace:-}" ] && [ -n "${originating_tool:-}" ] || return 0
   kubectl get components -n "${tenant_namespace}" -l "originating-tool=${originating_tool}" -o json \
-    | jq -r --argjson window "$(( ${IIB_PENDING_WINDOW_MINUTES:-60} * 60 ))" '
+    | jq -r --argjson window "$(( ${IIB_PENDING_WINDOW_MINUTES:-60} * 60 ))" \
+        --arg annotation "${IIB_REQUESTS_ANNOTATION:-}" '
         .items[]
         | select(now - (.metadata.creationTimestamp | fromdateiso8601) < $window)
-        | (.spec.source.git.context // "" | capture("v(?<v>[0-9]+\\.[0-9]+)").v)? // empty'
+        | ((.spec.source.git.context // "" | capture("v(?<v>[0-9]+\\.[0-9]+)").v)? // empty) as $v
+        | (((.metadata.annotations // {})[$annotation] // "1" | tonumber?) // 1) as $n
+        | range($n) | $v'
 }
 
 declare -A queue_of iib pending qload
@@ -213,9 +259,9 @@ for slot in $(for i in "${!weights[@]}"; do [ "${weights[$i]}" -gt 0 ] && echo "
     for v in "${versions[@]}"; do if [ -z "${used_version[$v]+x}" ]; then candidates+=("${v}"); fi; done
   fi
   best=$(for v in "${candidates[@]}"; do score "${v}"; done | sort -n | head -1)
-  near=()
-  for v in "${candidates[@]}"; do if [ "$(score "${v}")" -le $(( best + 1 )) ]; then near+=("${v}"); fi; done
-  v="${near[RANDOM % ${#near[@]}]}"
+  lightest=()
+  for v in "${candidates[@]}"; do if [ "$(score "${v}")" -eq "${best}" ]; then lightest+=("${v}"); fi; done
+  v="${lightest[RANDOM % ${#lightest[@]}]}"
   q=$(queue_for "${v}")
   picked[$slot]="${v}"
   used_version[$v]=1
