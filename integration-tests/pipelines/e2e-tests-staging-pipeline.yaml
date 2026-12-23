@@ -92,9 +92,17 @@ spec:
             description: Test output
           - name: RUN_TEST_METADATA
             description: Structured run-test metadata for PR comment updates
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: run-test
             image: $(params.STEP_IMAGE)
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
               - name: SNAPSHOT
                 value: $(params.SNAPSHOT)
@@ -103,11 +111,6 @@ spec:
                   secretKeyRef:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: PR_NUMBER
                 valueFrom:
                   fieldRef:
@@ -203,6 +206,26 @@ spec:
               # due to set -e, this catches all EXIT and ERR calls and the task should never fail with nonzero exit code
               trap 'exitfunc $? $LINENO "$BASH_COMMAND"' EXIT
 
+              # RELEASE-2841: resolve App installation token or static PAT after the
+              # EXIT trap so failures still write TEST_OUTPUT. Do not enable xtrace
+              # here — that would leak later secret writes into TaskRun logs.
+              set +x
+              _github_token_file="$(mktemp)"
+              if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                --creds-dir /etc/github-credentials \
+                --output "${_github_token_file}"; then
+                rm -f "${_github_token_file}"
+                echo "🔴 error: failed to resolve GitHub credentials" >&2
+                exit 1
+              fi
+              GITHUB_TOKEN="$(cat "${_github_token_file}")"
+              rm -f "${_github_token_file}"
+              if [ -z "${GITHUB_TOKEN}" ]; then
+                echo "🔴 error: resolved GitHub token is empty" >&2
+                exit 1
+              fi
+              export GITHUB_TOKEN
+
               echo "PR_GIT_URL: $(params.PR_GIT_URL)"
               echo "PR_GIT_REVISION: $(params.PR_GIT_REVISION)"
               if [ -n "${PR_NUMBER}" ]; then
@@ -280,6 +303,9 @@ spec:
         params:
           - name: STEP_IMAGE
           - name: RUN_TEST_METADATA
+        # Intentionally uses the shared e2e-test-github-token PAT (not per-suite
+        # App secrets). This finally runs on the utils image, which does not ship
+        # resolve-github-token.sh; keep a static token key here for RELEASE-2841.
         volumes:
           - name: github-token
             secret:
@@ -330,15 +356,18 @@ spec:
           - name: STEP_IMAGE
           - name: GITHUB_TOKEN_SECRET_NAME
           - name: VAULT_PASSWORD_SECRET_NAME
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: cleanup-resources
             image: $(params.STEP_IMAGE)
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: uuid
                 value: $(context.pipelineRun.uid)
               - name: VAULT_PASSWORD
@@ -347,6 +376,26 @@ spec:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
             script: |
+              #!/usr/bin/env bash
+              # RELEASE-2841: resolve App installation token or static PAT; never log
+              # the value. Do not enable xtrace here (would leak vault password writes).
+              set +x
+              _github_token_file="$(mktemp)"
+              if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                --creds-dir /etc/github-credentials \
+                --output "${_github_token_file}"; then
+                rm -f "${_github_token_file}"
+                echo "🔴 error: failed to resolve GitHub credentials" >&2
+                exit 1
+              fi
+              GITHUB_TOKEN="$(cat "${_github_token_file}")"
+              rm -f "${_github_token_file}"
+              if [ -z "${GITHUB_TOKEN}" ]; then
+                echo "🔴 error: resolved GitHub token is empty" >&2
+                exit 1
+              fi
+              export GITHUB_TOKEN
+
               #
               # Why are we doing this?
               # - When pushing new changes to a PR, the integration-service

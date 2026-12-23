@@ -133,6 +133,10 @@ spec:
               Short failure summary written by generate-large-snapshot.sh on
               error, capturing the component, step, and command that failed.
               Surfaced in the test-report finally task for quick triage.
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: run-test
             image: $(params.STEP_IMAGE)
@@ -143,6 +147,10 @@ spec:
               limits:
                 cpu: '1'
                 memory: 512Mi
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
               - name: SNAPSHOT
                 value: $(params.SNAPSHOT)
@@ -153,11 +161,6 @@ spec:
                   secretKeyRef:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: uuid
                 value: $(context.pipelineRun.uid)
               - name: PR_NUMBER
@@ -234,6 +237,26 @@ spec:
               }
               trap 'exitfunc $? $LINENO "$BASH_COMMAND"' EXIT
 
+              # RELEASE-2841: resolve App installation token or static PAT after the
+              # EXIT trap so failures still write results. Do not enable xtrace —
+              # that would leak VAULT_PASSWORD below into TaskRun logs.
+              set +x
+              _github_token_file="$(mktemp)"
+              if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                --creds-dir /etc/github-credentials \
+                --output "${_github_token_file}"; then
+                rm -f "${_github_token_file}"
+                echo "🔴 error: failed to resolve GitHub credentials" >&2
+                exit 1
+              fi
+              GITHUB_TOKEN="$(cat "${_github_token_file}")"
+              rm -f "${_github_token_file}"
+              if [ -z "${GITHUB_TOKEN}" ]; then
+                echo "🔴 error: resolved GitHub token is empty" >&2
+                exit 1
+              fi
+              export GITHUB_TOKEN
+
               echo "PR_GIT_URL: $(params.PR_GIT_URL)"
               echo "PR_GIT_REVISION: $(params.PR_GIT_REVISION)"
               echo "PR_NUMBER: ${PR_NUMBER}"
@@ -243,6 +266,7 @@ spec:
               umask 077
               VAULT_PASSWORD_FILE=$(mktemp)
               export VAULT_PASSWORD_FILE
+              set +x
               printf '%s' "${VAULT_PASSWORD:?}" > "${VAULT_PASSWORD_FILE}"
               chmod 0600 "${VAULT_PASSWORD_FILE}"
 
@@ -478,6 +502,10 @@ spec:
         stepTemplate:
           securityContext:
             runAsUser: 1001
+        volumes:
+          - name: github-creds
+            secret:
+              secretName: $(params.GITHUB_TOKEN_SECRET_NAME)
         steps:
           - name: cleanup-resources
             image: $(params.STEP_IMAGE)
@@ -488,20 +516,39 @@ spec:
               limits:
                 cpu: 100m
                 memory: 128Mi
+            volumeMounts:
+              - name: github-creds
+                mountPath: /etc/github-credentials
+                readOnly: true
             env:
               - name: VAULT_PASSWORD
                 valueFrom:
                   secretKeyRef:
                     name: $(params.VAULT_PASSWORD_SECRET_NAME)
                     key: password
-              - name: GITHUB_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: $(params.GITHUB_TOKEN_SECRET_NAME)
-                    key: token
               - name: uuid
                 value: $(context.pipelineRun.uid)
             script: |
+              #!/usr/bin/env bash
+              # RELEASE-2841: re-resolve immediately before cleanup so App tokens
+              # are fresh (~1h expiry). Do not enable xtrace (vault password leak).
+              set +x
+              _github_token_file="$(mktemp)"
+              if ! "/home/e2e/tests/scripts/resolve-github-token.sh" \
+                --creds-dir /etc/github-credentials \
+                --output "${_github_token_file}"; then
+                rm -f "${_github_token_file}"
+                echo "🔴 error: failed to resolve GitHub credentials" >&2
+                exit 1
+              fi
+              GITHUB_TOKEN="$(cat "${_github_token_file}")"
+              rm -f "${_github_token_file}"
+              if [ -z "${GITHUB_TOKEN}" ]; then
+                echo "🔴 error: resolved GitHub token is empty" >&2
+                exit 1
+              fi
+              export GITHUB_TOKEN
+
               # shellcheck source=/dev/null
               . "/home/e2e/tests/$(params.PIPELINE_TEST_SUITE)/test.env"
 
