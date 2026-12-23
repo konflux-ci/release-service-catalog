@@ -41,6 +41,7 @@ def create(
     task_timeout="0h55m0s",
     finally_timeout="0h5m0s",
     cleanup=True,
+    preserve_same_pod=False,
     k8s_api=None,
 ):
     global _counter
