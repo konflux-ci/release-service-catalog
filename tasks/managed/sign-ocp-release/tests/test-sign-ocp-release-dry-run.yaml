@@ -1,0 +1,196 @@
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: test-sign-ocp-release-dry-run
+spec:
+  description: Test dry-run planning with no checksum files and no signing requests
+  params:
+    - name: ociStorage
+      type: string
+      description: OCI repository for test artifacts
+    - name: ociArtifactExpiresAfter
+      type: string
+      description: Expiration for test artifacts
+      default: 1d
+    - name: orasOptions
+      type: string
+      description: Options for the test artifact registry
+      default: --insecure
+    - name: trustedArtifactsDebug
+      type: string
+      description: Debug flag
+      default: ''
+    - name: dataDir
+      type: string
+      description: Test data directory
+  tasks:
+    - name: setup
+      taskSpec:
+        results:
+          - name: sourceDataArtifact
+            type: string
+        volumes:
+          - name: workdir
+            emptyDir: {}
+        stepTemplate:
+          volumeMounts:
+            - name: workdir
+              mountPath: /var/workdir
+          env:
+            - name: TEST_DIR
+              value: $(params.dataDir)
+            - name: ORAS_OPTIONS
+              value: $(params.orasOptions)
+        steps:
+          - name: write-inputs
+            image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              python3 - <<'PYSETUP'
+              import hashlib, json, os
+              from pathlib import Path
+              root=Path(os.environ['TEST_DIR']); root.mkdir(parents=True,exist_ok=True)
+              raw=b'{"schemaVersion":2}'
+              digest='sha256:'+hashlib.sha256(raw).hexdigest()
+              repo='quay.io/openshift-release-dev/ocp-release'
+              infos={'x86_64':{'image':repo+':4.23.1-x86_64','digest':digest,'metadata':{'version':'4.23.1'}}}
+              (root/'input').mkdir()
+              (root/'input/release-infos.json').write_text(json.dumps(infos))
+              (root/'input/message-digests.json').write_text('[]')
+              (root/'snapshot.json').write_text(json.dumps({'components':[{'containerImage':repo+'@'+digest}]}))
+              (root/'release.json').write_text(json.dumps({'status':{'attribution':{'author':'test-human'}}}))
+              (root/'rpa.json').write_text(json.dumps({'spec':{'data':{'sign':{'configMapName':'ocp-test-signing'},'ocpSigning':{'clientType':'ocp'}}}}))
+              PYSETUP
+          - name: create-input
+            computeResources:
+              limits:
+                memory: 128Mi
+              requests:
+                memory: 128Mi
+                cpu: 100m
+            ref:
+              name: create-trusted-artifact
+            params:
+              - name: ociStorage
+                value: $(params.ociStorage)
+              - name: workDir
+                value: $(params.dataDir)/input
+              - name: sourceDataArtifact
+                value: $(params.dataDir)/input-artifact.txt
+              - name: orasOptions
+                value: $(params.orasOptions)
+          - name: write-request
+            image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              python3 - <<'PYREQUEST'
+              import json, os
+              from pathlib import Path
+              root=Path(os.environ['TEST_DIR'])
+              ref=(root/'input-artifact.txt').read_text().strip()
+              (root/'data.json').write_text(json.dumps({'ocpSigning':{'inputArtifact':ref,'dryRun':True}}))
+              PYREQUEST
+          - name: create-collected-data
+            computeResources:
+              limits:
+                memory: 128Mi
+              requests:
+                memory: 128Mi
+                cpu: 100m
+            ref:
+              name: create-trusted-artifact
+            params:
+              - name: ociStorage
+                value: $(params.ociStorage)
+              - name: workDir
+                value: $(params.dataDir)
+              - name: sourceDataArtifact
+                value: $(results.sourceDataArtifact.path)
+              - name: orasOptions
+                value: $(params.orasOptions)
+    - name: run-task
+      taskRef:
+        name: sign-ocp-release
+      params:
+        - name: dataPath
+          value: data.json
+        - name: releasePath
+          value: release.json
+        - name: releasePlanAdmissionPath
+          value: rpa.json
+        - name: snapshotPath
+          value: snapshot.json
+        - name: sourceDataArtifact
+          value: $(tasks.setup.results.sourceDataArtifact)
+        - name: pipelineRunUid
+          value: $(context.pipelineRun.uid)
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: orasOptions
+          value: $(params.orasOptions)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: taskGitUrl
+          value: https://github.com/konflux-ci/release-service-catalog.git
+        - name: taskGitRevision
+          value: development
+      runAfter:
+        - setup
+    - name: check-result
+      taskSpec:
+        params:
+          - name: artifact
+            type: string
+          - name: dataDir
+            type: string
+          - name: orasOptions
+            type: string
+        volumes:
+          - name: workdir
+            emptyDir: {}
+        stepTemplate:
+          volumeMounts:
+            - name: workdir
+              mountPath: /var/workdir
+        steps:
+          - name: restore-output
+            ref:
+              name: use-trusted-artifact
+            params:
+              - name: workDir
+                value: $(params.dataDir)
+              - name: sourceDataArtifact
+                value: $(params.artifact)
+              - name: orasOptions
+                value: $(params.orasOptions)
+          - name: assert-plan-only
+            image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
+            env:
+              - name: OUTPUT_DIR
+                value: $(params.dataDir)
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              python3 - <<'PYCHECK'
+              import json, os
+              from pathlib import Path
+              root=Path(os.environ['OUTPUT_DIR'])
+              plan=json.loads((root/'signing-plan.json').read_text())
+              assert plan['dryRun'] is True
+              assert plan['key']=='redhate2etesting'
+              assert len(plan['payloads'])==1 and plan['checksums']=={}
+              assert not (root/'json_digests').exists()
+              assert not (root/'message_digests').exists()
+              PYCHECK
+      params:
+        - name: artifact
+          value: $(tasks.run-task.results.sourceDataArtifact)
+        - name: dataDir
+          value: $(params.dataDir)
+        - name: orasOptions
+          value: $(params.orasOptions)
+      runAfter:
+        - run-task
